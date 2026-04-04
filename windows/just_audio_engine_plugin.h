@@ -1,0 +1,167 @@
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <xaudio2.h>
+#include <x3daudio.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+#include <flutter/method_channel.h>
+#include <flutter/event_channel.h>
+#include <flutter/event_sink.h>
+#include <flutter/event_stream_handler_functions.h>
+#include <flutter/plugin_registrar_windows.h>
+#include <flutter/standard_method_codec.h>
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace just_audio_engine {
+
+// ─── Forward declarations ─────────────────────────────────────────────────────
+
+struct AudioSource;
+struct AudioVoice;
+class  JustAudioEnginePlayer;
+
+// ─── AudioSource ─────────────────────────────────────────────────────────────
+
+struct AudioSource {
+    std::vector<BYTE>    pcmData;   // Interleaved 32-bit float PCM
+    WAVEFORMATEX         format{};
+    UINT32               frames{};
+};
+
+// ─── AudioVoice ──────────────────────────────────────────────────────────────
+
+struct AudioVoice {
+    IXAudio2SourceVoice* xvoice   = nullptr;
+    std::string          sourceId;
+    float                volume   = 1.0f;
+    bool                 loop     = false;
+    bool                 isProtected = false;
+    bool                 active   = true;
+};
+
+// ─── Voice callback ──────────────────────────────────────────────────────────
+
+class VoiceCallback : public IXAudio2VoiceCallback {
+public:
+    std::function<void()> onEnd;
+
+    void STDMETHODCALLTYPE OnStreamEnd() override {
+        if (onEnd) onEnd();
+    }
+    void STDMETHODCALLTYPE OnVoiceProcessingPassStart(UINT32) override {}
+    void STDMETHODCALLTYPE OnVoiceProcessingPassEnd()           override {}
+    void STDMETHODCALLTYPE OnBufferStart(void*)                 override {}
+    void STDMETHODCALLTYPE OnBufferEnd(void*)                   override {}
+    void STDMETHODCALLTYPE OnLoopEnd(void*)                     override {}
+    void STDMETHODCALLTYPE OnVoiceError(void*, HRESULT)         override {}
+};
+
+// ─── JustAudioEnginePlayer ─────────────────────────────────────────────────────────
+
+class JustAudioEnginePlayer {
+public:
+    JustAudioEnginePlayer();
+    ~JustAudioEnginePlayer();
+
+    bool Initialize();
+    void Dispose();
+
+    // Source
+    std::string LoadSource(const std::string& assetPath, bool stream);
+    void        DisposeSource(const std::string& sourceId);
+
+    // Voice
+    std::string PlayVoice(const std::string& sourceId,
+                          float volume, bool loop, float pan, float pitch, float speed);
+    void StopVoice(const std::string& voiceId);
+    void PauseVoice(const std::string& voiceId);
+    void ResumeVoice(const std::string& voiceId);
+    void SetVoiceVolume(const std::string& voiceId, float volume);
+    void SetVoiceLoop(const std::string& voiceId, bool loop);
+    void SetVoicePan(const std::string& voiceId, float pan);
+    void SetVoicePitch(const std::string& voiceId, float pitch);
+    void SetVoiceSpeed(const std::string& voiceId, float speed);
+    bool IsVoiceActive(const std::string& voiceId);
+    void SetVoiceProtected(const std::string& voiceId, bool protect);
+    void FadeVoiceVolume(const std::string& voiceId, float target, int durationMs);
+    void SetGlobalVolume(float volume);
+
+    // 3D
+    void SetVoice3DPosition(const std::string& voiceId, float x, float y, float z);
+    void SetListener3D(float px, float py, float pz,
+                       float fx, float fy, float fz,
+                       float ux, float uy, float uz);
+
+    // Effects
+    void SetEffect(const std::string& voiceId, const std::string& effectType,
+                   const std::map<std::string, double>& params);
+    void ClearEffects(const std::string& voiceId);
+
+    // Event sink (voice ended)
+    void SetEventSink(std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> sink);
+    // Drain queued voice-ended events on the platform thread.
+    void DrainPendingEvents();
+
+private:
+    Microsoft::WRL::ComPtr<IXAudio2>  xaudio2_;
+    IXAudio2MasteringVoice*           masterVoice_ = nullptr;
+    X3DAUDIO_HANDLE                   x3dHandle_{};
+
+    std::map<std::string, std::shared_ptr<AudioSource>>  sources_;
+    std::map<std::string, std::shared_ptr<AudioVoice>>   voices_;
+    std::map<std::string, std::shared_ptr<VoiceCallback>> callbacks_;
+
+    std::mutex           mutex_;
+    float                globalVolume_ = 1.0f;
+    int                  sourceCounter_ = 0;
+    int                  voiceCounter_  = 0;
+
+    bool coInitialized_ = false;
+    bool mfStarted_     = false;
+
+    // Voice-ended events queued from XAudio2 callback thread, drained on platform thread.
+    std::mutex              pendingMutex_;
+    std::vector<std::string> pendingEnded_;
+
+    std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> eventSink_;
+
+    bool LoadPCMFromFile(const std::string& assetPath, AudioSource& out, std::string& errOut);
+    void EmitVoiceEnded(const std::string& voiceId);
+
+public:
+    std::string lastError_;  // Last error detail from LoadPCMFromFile, sent back to Dart.
+};
+
+// ─── Plugin class ─────────────────────────────────────────────────────────────
+
+class JustAudioEnginePlugin : public flutter::Plugin {
+public:
+    static void RegisterWithRegistrar(flutter::PluginRegistrarWindows* registrar);
+    JustAudioEnginePlugin(flutter::PluginRegistrarWindows* registrar);
+    ~JustAudioEnginePlugin() override;
+
+private:
+    void HandleMethodCall(
+        const flutter::MethodCall<flutter::EncodableValue>& call,
+        std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+    std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> method_channel_;
+    std::unique_ptr<flutter::EventChannel<flutter::EncodableValue>>  event_channel_;
+    std::unique_ptr<JustAudioEnginePlayer>                                  player_;
+};
+
+}  // namespace just_audio_engine

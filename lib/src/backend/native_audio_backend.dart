@@ -1,0 +1,233 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
+
+import 'audio_backend.dart';
+import '../audio_effect.dart';
+import '../audio_3d.dart';
+
+/// Platform-channel bridge to the native audio plugin.
+///
+/// All calls are forwarded over `com.justunknown.justaudioengine/methods`.
+/// Voice-ended events arrive on `com.justunknown.justaudioengine/events`.
+class NativeAudioBackend implements AudioBackend {
+  static const _kMethod = MethodChannel(
+    'com.justunknown.justaudioengine/methods',
+  );
+  static const _kEvents = EventChannel(
+    'com.justunknown.justaudioengine/events',
+  );
+
+  final StreamController<String> _voiceEndedCtrl =
+      StreamController<String>.broadcast();
+  StreamSubscription? _eventSub;
+
+  @override
+  Stream<String> get voiceEndedStream => _voiceEndedCtrl.stream;
+
+  // ── Lifecycle ───────────────────────────────────────────────────────────────
+
+  @override
+  Future<bool> initialize() async {
+    try {
+      final ok = await _kMethod.invokeMethod<bool>('initialize') ?? false;
+
+      // Subscribe to native → Dart voice-ended events.
+      _eventSub = _kEvents.receiveBroadcastStream().listen((dynamic event) {
+        if (event is Map && event['type'] == 'voiceEnded') {
+          final id = event['voiceId'] as String?;
+          if (id != null && !_voiceEndedCtrl.isClosed) {
+            _voiceEndedCtrl.add(id);
+          }
+        }
+      });
+
+      return ok;
+    } on PlatformException catch (e) {
+      debugPrint('NativeAudioBackend: initialize failed — ${e.message}');
+      return false;
+    }
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _eventSub?.cancel();
+    if (!_voiceEndedCtrl.isClosed) await _voiceEndedCtrl.close();
+    try {
+      await _kMethod.invokeMethod('dispose');
+    } on PlatformException catch (e) {
+      debugPrint('NativeAudioBackend: dispose error — ${e.message}');
+    }
+  }
+
+  // ── Source management ───────────────────────────────────────────────────────
+
+  @override
+  Future<String?> loadSource(String path, {bool stream = false}) async {
+    try {
+      final result = await _kMethod.invokeMapMethod<String, dynamic>(
+        'loadSource',
+        {'path': path, 'stream': stream},
+      );
+      return result?['sourceId'] as String?;
+    } on PlatformException catch (e) {
+      debugPrint('NativeAudioBackend: loadSource($path) error — ${e.message}');
+      return null;
+    }
+  }
+
+  @override
+  Future<void> disposeSource(String sourceId) async {
+    await _safeInvoke('disposeSource', {'sourceId': sourceId});
+  }
+
+  // ── Voice control ───────────────────────────────────────────────────────────
+
+  @override
+  Future<String?> playVoice(
+    String sourceId, {
+    double volume = 1.0,
+    bool loop = false,
+    double pan = 0.0,
+    double pitch = 1.0,
+    double speed = 1.0,
+    String busName = 'sfx', // bus routing applied Dart-side; ignored by native
+  }) async {
+    try {
+      final result = await _kMethod.invokeMapMethod<String, dynamic>('play', {
+        'sourceId': sourceId,
+        'volume': volume,
+        'loop': loop,
+        'pan': pan,
+        'pitch': pitch,
+        'speed': speed,
+      });
+      return result?['voiceId'] as String?;
+    } on PlatformException catch (e) {
+      debugPrint('NativeAudioBackend: play error — ${e.message}');
+      return null;
+    }
+  }
+
+  @override
+  Future<void> stopVoice(String voiceId) =>
+      _safeInvoke('stop', {'voiceId': voiceId});
+
+  @override
+  Future<void> pauseVoice(String voiceId) =>
+      _safeInvoke('pause', {'voiceId': voiceId});
+
+  @override
+  Future<void> resumeVoice(String voiceId) =>
+      _safeInvoke('resume', {'voiceId': voiceId});
+
+  @override
+  Future<void> setVoiceVolume(String voiceId, double volume) =>
+      _safeInvoke('setVolume', {'voiceId': voiceId, 'volume': volume});
+
+  @override
+  Future<void> setVoiceLoop(String voiceId, {required bool loop}) =>
+      _safeInvoke('setLoop', {'voiceId': voiceId, 'loop': loop});
+
+  @override
+  Future<void> setVoicePan(String voiceId, double pan) =>
+      _safeInvoke('setPan', {'voiceId': voiceId, 'pan': pan});
+
+  @override
+  Future<void> setVoicePitch(String voiceId, double pitch) =>
+      _safeInvoke('setPitch', {'voiceId': voiceId, 'pitch': pitch});
+
+  @override
+  Future<void> setVoiceSpeed(String voiceId, double speed) =>
+      _safeInvoke('setSpeed', {'voiceId': voiceId, 'speed': speed});
+
+  @override
+  Future<bool> isVoiceActive(String voiceId) async {
+    try {
+      final result = await _kMethod.invokeMapMethod<String, dynamic>(
+        'isVoiceActive',
+        {'voiceId': voiceId},
+      );
+      return result?['active'] as bool? ?? false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> setVoiceProtected(String voiceId, {required bool protect}) =>
+      _safeInvoke('setProtected', {'voiceId': voiceId, 'protect': protect});
+
+  @override
+  Future<void> fadeVoiceVolume(
+    String voiceId,
+    double target,
+    Duration duration,
+  ) => _safeInvoke('fadeVolume', {
+    'voiceId': voiceId,
+    'target': target,
+    'durationMs': duration.inMilliseconds,
+  });
+  @override
+  Future<void> cancelFade(String voiceId) =>
+      _safeInvoke('cancelFade', {'voiceId': voiceId});
+
+  // ── Bulk operations ──────────────────────────────────────────────────────────
+
+  @override
+  Future<void> stopVoices(List<String> voiceIds) =>
+      Future.wait(voiceIds.map((id) => _safeInvoke('stop', {'voiceId': id})));
+
+  @override
+  Future<void> setBulkVoiceVolumes(Map<String, double> volumes) => Future.wait(
+    volumes.entries
+        .map(
+          (e) =>
+              _safeInvoke('setVolume', {'voiceId': e.key, 'volume': e.value}),
+        )
+        .toList(),
+  );
+  // ── Global & bus ────────────────────────────────────────────────────────────
+
+  @override
+  Future<void> setGlobalVolume(double volume) =>
+      _safeInvoke('setGlobalVolume', {'volume': volume});
+
+  @override
+  Future<void> setBusVolume(String name, double volume) async {
+    // Bus volume is applied as a Dart-side multiplier in AudioEngine._effectiveVolume
+    // before every playVoice call. There is no native mixer bus to update, so
+    // this is intentionally a no-op on native platforms.
+  }
+
+  // ── Spatial audio ────────────────────────────────────────────────────────────
+
+  @override
+  Future<void> setVoice3DPosition(String voiceId, Audio3DPosition position) =>
+      _safeInvoke('set3DPosition', {'voiceId': voiceId, ...position.toMap()});
+
+  @override
+  Future<void> setListener3D(Audio3DListener listener) =>
+      _safeInvoke('setListener3D', listener.toMap());
+
+  // ── DSP effects ──────────────────────────────────────────────────────────────
+
+  @override
+  Future<void> setVoiceEffect(String voiceId, AudioEffect effect) =>
+      _safeInvoke('setEffect', {'voiceId': voiceId, ...effect.toMap()});
+
+  @override
+  Future<void> clearVoiceEffects(String voiceId) =>
+      _safeInvoke('clearEffects', {'voiceId': voiceId});
+
+  // ── Helper ───────────────────────────────────────────────────────────────────
+
+  Future<void> _safeInvoke(String method, [Map<String, dynamic>? args]) async {
+    try {
+      await _kMethod.invokeMethod(method, args);
+    } on PlatformException catch (e) {
+      debugPrint('NativeAudioBackend: $method error — ${e.message}');
+    }
+  }
+}
