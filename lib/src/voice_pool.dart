@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:just_memory/just_memory.dart';
+
 import 'backend/audio_backend.dart';
 
 /// Manages a pool of concurrent active voices.
@@ -10,21 +12,37 @@ import 'backend/audio_backend.dart';
 class VoicePool {
   final int maxVoices;
   final AudioBackend _backend;
+  final MemoryProfiler _profiler = MemoryProfiler();
 
   /// Insertion-ordered map: voiceId → protected flag.
   ///
   /// [LinkedHashMap] preserves insertion order for FIFO eviction and gives
   /// O(1) lookup, insert, and remove — replacing the previous O(n) [List].
   final LinkedHashMap<String, bool> _voices = LinkedHashMap();
+  final ObjectPool<List<String>> _voiceIdBufferPool = ObjectPool<List<String>>(
+    create: () => <String>[],
+    reset: (ids) => ids.clear(),
+    initialSize: 1,
+    maxSize: 2,
+    debugLabel: 'audio-voice-id-buffers',
+  );
 
   StreamSubscription<String>? _endedSub;
+  final MemoryScope _scope = MemoryScope(debugLabel: 'audio-voice-pool');
 
   VoicePool({required AudioBackend backend, this.maxVoices = 64})
-    : _backend = backend;
+    : _backend = backend {
+    _profiler.trackPool('audio.voiceBuffers', _voiceIdBufferPool);
+  }
 
   /// Call once after [backend.initialize()] to start listening to ended events.
   void attach() {
+    if (_endedSub != null) return;
     _endedSub = _backend.voiceEndedStream.listen(_onVoiceEnded);
+    _scope.own(() {
+      unawaited(_endedSub?.cancel());
+      _endedSub = null;
+    });
   }
 
   void _onVoiceEnded(String voiceId) {
@@ -70,13 +88,23 @@ class VoicePool {
 
   Future<void> stopAll() async {
     if (_voices.isEmpty) return;
-    final ids = List<String>.from(_voices.keys);
-    await _backend.stopVoices(ids);
-    _voices.clear();
+
+    final ids = _voiceIdBufferPool.acquire();
+    try {
+      ids.addAll(_voices.keys);
+      await _backend.stopVoices(ids);
+      _voices.clear();
+    } finally {
+      _voiceIdBufferPool.release(ids);
+    }
   }
+
+  MemoryProfileSnapshot captureProfile() => _profiler.capture();
 
   Future<void> dispose() async {
     await _endedSub?.cancel();
+    _endedSub = null;
+    _scope.dispose();
     await stopAll();
   }
 }
