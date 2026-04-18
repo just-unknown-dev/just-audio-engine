@@ -1,8 +1,9 @@
 name: just_audio_engine
 description: "High-performance audio processing pipeline for just_game_engine. Supports all platforms with native backends (AVAudioEngine, XAudio2, OpenAL) and Web Audio API."
-version: 1.0.0
-homepage: https://engine.justunknown.com/
+version: 1.0.1
+homepage: https://github.com/just-unknown-dev/just-audio-engine
 repository: https://github.com/just-unknown-dev/just-audio-engine
+issue_tracker: https://github.com/just-unknown-dev/just-audio-engine/issues
 
 environment:
   sdk: ^3.11.0

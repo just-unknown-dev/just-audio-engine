@@ -1,3 +1,7 @@
+## 1.0.1
+
+* Shifted memory management responsibilities to the `just_memory` package for cleaner separation of concerns and improved maintainability.
+
 ## 1.0.0
 
 * Initial release of `just_audio_engine` — high-performance audio processing pipeline for `just_game_engine`.
