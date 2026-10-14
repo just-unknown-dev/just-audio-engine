@@ -30,8 +30,7 @@ class VoicePool {
   StreamSubscription<String>? _endedSub;
   final MemoryScope _scope = MemoryScope(debugLabel: 'audio-voice-pool');
 
-  VoicePool({required AudioBackend backend, this.maxVoices = 64})
-    : _backend = backend {
+  VoicePool({required this._backend, this.maxVoices = 64}) {
     _profiler.trackPool('audio.voiceBuffers', _voiceIdBufferPool);
   }
 

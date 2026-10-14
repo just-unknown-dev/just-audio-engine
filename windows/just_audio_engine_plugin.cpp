@@ -52,6 +52,13 @@ JustAudioEnginePlayer::JustAudioEnginePlayer() {}
 JustAudioEnginePlayer::~JustAudioEnginePlayer() { Dispose(); }
 
 bool JustAudioEnginePlayer::Initialize() {
+    // The player lives as long as the process, but the Dart side does not: a
+    // hot restart starts a new isolate that initializes again without ever
+    // having disposed. Start clean — creating a second XAudio2 engine over
+    // the first would release it under its live voices, which keep playing
+    // and crash the next Dispose().
+    if (xaudio2_ || masterVoice_ || mfStarted_) Dispose();
+
     // CoInitializeEx may return S_FALSE (already init on this thread) or
     // RPC_E_CHANGED_MODE (Flutter uses STA). In all cases COM is usable;
     // only call CoUninitialize if we were the one to initialize it.
@@ -104,6 +111,11 @@ void JustAudioEnginePlayer::Dispose() {
 
     if (mfStarted_)     { MFShutdown();    mfStarted_     = false; }
     if (coInitialized_) { CoUninitialize(); coInitialized_ = false; }
+
+    // Ended events of voices that are gone are for no one. The id counters
+    // are kept, so a late callback never names a voice made after this.
+    std::lock_guard<std::mutex> pending(pendingMutex_);
+    pendingEnded_.clear();
 }
 
 bool JustAudioEnginePlayer::LoadPCMFromFile(const std::string& assetPath, AudioSource& out, std::string& errOut) {
@@ -330,11 +342,56 @@ void JustAudioEnginePlayer::SetVoiceVolume(const std::string& voiceId, float vol
 }
 
 void JustAudioEnginePlayer::SetVoiceLoop(const std::string& voiceId, bool loop) {
-    // Changing loop on a running XAudio2 voice requires re-submitting.
-    // Mark for next playback.
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end())
-        it->second->loop = loop;
+    auto vit = voices_.find(voiceId);
+    if (vit == voices_.end() || !vit->second->xvoice) return;
+    AudioVoice& voice = *vit->second;
+    if (voice.loop == loop) return;
+    auto cit = callbacks_.find(voiceId);
+    auto sit = sources_.find(voice.sourceId);
+    if (cit == callbacks_.end() || sit == sources_.end()) return;
+
+    XAUDIO2_VOICE_STATE state{};
+    voice.xvoice->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    // Played out already: its end is on the way, and nothing is left to loop.
+    if (state.BuffersQueued == 0) return;
+    voice.loop = loop;
+
+    if (loop) {
+        // XAudio2 cannot make a buffer it is playing loop: queue the sound
+        // again, looping, behind the pass that is playing — whose end is then
+        // not the voice's end.
+        XAUDIO2_BUFFER buf{};
+        buf.pAudioData = sit->second->pcmData.data();
+        buf.AudioBytes = static_cast<UINT32>(sit->second->pcmData.size());
+        buf.Flags      = XAUDIO2_END_OF_STREAM;
+        buf.LoopCount  = XAUDIO2_LOOP_INFINITE;
+        if (SUCCEEDED(voice.xvoice->SubmitSourceBuffer(&buf))) ++cit->second->skipEnds;
+        return;
+    }
+    // A looping copy that still waits behind a single pass (its end not yet
+    // skipped): drop it, and that pass ends the voice after all.
+    int waiting = 1;
+    if (cit->second->skipEnds.compare_exchange_strong(waiting, 0)) {
+        if (cit->second->buffersStarted.load() > 0) {
+            // The single pass is playing: a flush keeps it, and drops the copy.
+            (void)voice.xvoice->FlushSourceBuffers();
+        } else {
+            // Nothing has played yet, and a flush would take the single pass
+            // as well: queue it afresh, on its own.
+            (void)voice.xvoice->Stop();
+            (void)voice.xvoice->FlushSourceBuffers();
+            XAUDIO2_BUFFER buf{};
+            buf.pAudioData = sit->second->pcmData.data();
+            buf.AudioBytes = static_cast<UINT32>(sit->second->pcmData.size());
+            buf.Flags      = XAUDIO2_END_OF_STREAM;
+            (void)voice.xvoice->SubmitSourceBuffer(&buf);
+            (void)voice.xvoice->Start();
+        }
+    } else {
+        // Finish the pass that is playing, then end as a one-shot does.
+        (void)voice.xvoice->ExitLoop();
+    }
 }
 
 void JustAudioEnginePlayer::SetVoicePan(const std::string& voiceId, float pan) {
@@ -387,24 +444,41 @@ void JustAudioEnginePlayer::SetVoiceProtected(const std::string& voiceId, bool p
 void JustAudioEnginePlayer::FadeVoiceVolume(
     const std::string& voiceId, float target, int durationMs)
 {
+    int generation = 0;
+    float start = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = voices_.find(voiceId);
+        if (it == voices_.end()) return;
+        // A fade already running on this voice stops where it is.
+        generation = ++it->second->fadeGeneration;
+        start = it->second->volume;
+    }
     // Spawn a thread that steps volume linearly over durationMs.
-    std::thread([this, voiceId, target, durationMs]() {
+    std::thread([this, voiceId, target, durationMs, generation, start]() {
         const int steps = 50;
         const int sleepMs = durationMs / steps;
-        float start = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto it = voices_.find(voiceId);
-            if (it == voices_.end()) return;
-            start = it->second->volume;
-        }
-        float delta = (target - start) / steps;
+        const float delta = (target - start) / steps;
         for (int i = 1; i <= steps; ++i) {
-            float v = start + delta * i;
-            SetVoiceVolume(voiceId, v);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = voices_.find(voiceId);
+                // Stopped, cancelled, or another fade took over.
+                if (it == voices_.end() || it->second->fadeGeneration != generation) return;
+                const float v = start + delta * i;
+                it->second->volume = v;
+                if (it->second->xvoice)
+                    (void)it->second->xvoice->SetVolume(v * globalVolume_);
+            }
             Sleep(static_cast<DWORD>(sleepMs));
         }
     }).detach();
+}
+
+void JustAudioEnginePlayer::CancelVoiceFade(const std::string& voiceId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = voices_.find(voiceId); it != voices_.end())
+        ++it->second->fadeGeneration;
 }
 
 void JustAudioEnginePlayer::SetGlobalVolume(float volume) {
@@ -530,7 +604,10 @@ JustAudioEnginePlugin::JustAudioEnginePlugin(flutter::PluginRegistrarWindows* re
             player_->SetEventSink(std::move(sink));
             return nullptr;
         },
-        [](const flutter::EncodableValue*) { return nullptr; });
+        [this](const flutter::EncodableValue*) {
+            player_->SetEventSink(nullptr);
+            return nullptr;
+        });
     event_channel_->SetStreamHandler(std::move(handler));
 
     method_channel_->SetMethodCallHandler(
@@ -620,6 +697,7 @@ void JustAudioEnginePlugin::HandleMethodCall(
         result->Success(flutter::EncodableValue(res));
     } else if (name == "setProtected")  { player_->SetVoiceProtected(str("voiceId"), bln("protect"));   result->Success(flutter::EncodableValue());
     } else if (name == "fadeVolume")    { player_->FadeVoiceVolume(str("voiceId"), (float)dbl("target"), itg("durationMs", 1000)); result->Success(flutter::EncodableValue());
+    } else if (name == "cancelFade")    { player_->CancelVoiceFade(str("voiceId")); result->Success(flutter::EncodableValue());
     } else if (name == "setGlobalVolume") { player_->SetGlobalVolume((float)dbl("volume", 1.0)); result->Success(flutter::EncodableValue());
     } else if (name == "set3DPosition") { player_->SetVoice3DPosition(str("voiceId"), (float)dbl("x"), (float)dbl("y"), (float)dbl("z")); result->Success(flutter::EncodableValue());
     } else if (name == "setListener3D") {

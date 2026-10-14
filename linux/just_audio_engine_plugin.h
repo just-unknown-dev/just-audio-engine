@@ -38,6 +38,8 @@ struct JAVoice {
     bool   loop   = false;
     bool   isProtected = false;
     std::string sourceId;
+    // Bumped by each fade and by CancelVoiceFade: an older fade stops.
+    int    fadeGeneration = 0;
 };
 
 class JustAudioPlayerLinux {
@@ -65,6 +67,7 @@ public:
     bool IsVoiceActive(const std::string& voiceId);
     void SetVoiceProtected(const std::string& voiceId, bool protect);
     void FadeVoiceVolume(const std::string& voiceId, float target, int durationMs);
+    void CancelVoiceFade(const std::string& voiceId);
     void SetGlobalVolume(float volume);
 
     void SetVoice3DPosition(const std::string& voiceId, float x, float y, float z);

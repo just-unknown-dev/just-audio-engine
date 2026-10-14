@@ -1,13 +1,13 @@
 name: just_audio_engine
 description: "High-performance audio processing pipeline for just_game_engine. Supports all platforms with native backends (AVAudioEngine, XAudio2, OpenAL) and Web Audio API."
-version: 1.0.1
+version: 1.0.2
 homepage: https://github.com/just-unknown-dev/just-audio-engine
 repository: https://github.com/just-unknown-dev/just-audio-engine
 issue_tracker: https://github.com/just-unknown-dev/just-audio-engine/issues
 
 environment:
-  sdk: ^3.11.0
-  flutter: ">=3.0.0"
+  sdk: ^3.12.0
+  flutter: ">=3.44.0"
 
 dependencies:
   flutter:

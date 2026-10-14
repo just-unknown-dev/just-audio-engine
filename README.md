@@ -25,7 +25,7 @@ Add the dependency to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  just_audio_engine: ^1.0.1
+  just_audio_engine: ^1.0.2
 ```
 
 `just_audio_engine` is initialised automatically when it is first used (lazy init), but you can initialise it explicitly at startup:

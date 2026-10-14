@@ -223,11 +223,20 @@ class NativeAudioBackend implements AudioBackend {
 
   // ── Helper ───────────────────────────────────────────────────────────────────
 
+  /// Methods this platform's plugin turned out not to have, each told once.
+  final Set<String> _missing = {};
+
   Future<void> _safeInvoke(String method, [Map<String, dynamic>? args]) async {
     try {
       await _kMethod.invokeMethod(method, args);
     } on PlatformException catch (e) {
       debugPrint('NativeAudioBackend: $method error — ${e.message}');
+    } on MissingPluginException {
+      // What a platform cannot do is nothing to do there, not a crash in
+      // the game.
+      if (kDebugMode && _missing.add(method)) {
+        debugPrint('NativeAudioBackend: $method is not available here');
+      }
     }
   }
 }

@@ -40,10 +40,10 @@ class JustAudioEnginePlugin : FlutterPlugin, MethodCallHandler {
         when (call.method) {
             "initialize"    -> result.success(p.initialize())
             "dispose"       -> { p.dispose(); result.success(null) }
-            "loadSource"    -> result.success(p.loadSource(
+            "loadSource"    -> p.loadSource(
                 call.argument("path")!!,
                 call.argument("stream") ?: false
-            ))
+            ) { result.success(it) }
             "disposeSource" -> { p.disposeSource(call.argument("sourceId")!!); result.success(null) }
             "play"          -> result.success(p.play(
                 call.argument("sourceId")!!,
@@ -64,6 +64,7 @@ class JustAudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             "isVoiceActive" -> result.success(mapOf("active" to p.isVoiceActive(call.argument("voiceId")!!)))
             "setProtected"  -> { p.setProtected(call.argument("voiceId")!!, call.argument("protect")!!); result.success(null) }
             "fadeVolume"    -> { p.fadeVolume(call.argument("voiceId")!!, call.argument("target")!!, call.argument("durationMs")!!); result.success(null) }
+            "cancelFade"    -> { p.cancelFade(call.argument("voiceId")!!); result.success(null) }
             "setGlobalVolume" -> { p.setGlobalVolume(call.argument("volume")!!); result.success(null) }
             "set3DPosition" -> { p.set3DPosition(call.argument("voiceId")!!, call.argument("x")!!, call.argument("y")!!, call.argument("z")!!); result.success(null) }
             "setListener3D" -> { p.setListener3D(call.argument("px")!!, call.argument("py")!!, call.argument("pz")!!, call.argument("fx")!!, call.argument("fy")!!, call.argument("fz")!!); result.success(null) }

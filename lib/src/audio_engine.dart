@@ -532,6 +532,10 @@ class AudioEngine {
     if (volumes.isNotEmpty) _backend.setBulkVoiceVolumes(volumes);
   }
 
+  /// [path] as an asset key. A bare path is taken to be under assets/; a
+  /// package's asset (`packages/<name>/…`) is already a full key.
   String _normalisePath(String path) =>
-      path.startsWith('assets/') ? path : 'assets/$path';
+      path.startsWith('assets/') || path.startsWith('packages/')
+      ? path
+      : 'assets/$path';
 }

@@ -51,6 +51,9 @@ struct AudioVoice {
     bool                 loop     = false;
     bool                 isProtected = false;
     bool                 active   = true;
+    // Bumped by each fade and by CancelVoiceFade: a fade still stepping
+    // with an older number stops.
+    int                  fadeGeneration = 0;
 };
 
 // ─── Voice callback ──────────────────────────────────────────────────────────
@@ -58,13 +61,23 @@ struct AudioVoice {
 class VoiceCallback : public IXAudio2VoiceCallback {
 public:
     std::function<void()> onEnd;
+    // Passes that end without ending the voice: one that was playing when
+    // the voice was set to loop, with a looping copy queued behind it.
+    std::atomic<int> skipEnds{0};
+    // Buffers the voice has begun: until the first, a flush would take every
+    // buffer queued, the one about to play included.
+    std::atomic<int> buffersStarted{0};
 
     void STDMETHODCALLTYPE OnStreamEnd() override {
+        if (skipEnds.load() > 0) {
+            --skipEnds;
+            return;
+        }
         if (onEnd) onEnd();
     }
     void STDMETHODCALLTYPE OnVoiceProcessingPassStart(UINT32) override {}
     void STDMETHODCALLTYPE OnVoiceProcessingPassEnd()           override {}
-    void STDMETHODCALLTYPE OnBufferStart(void*)                 override {}
+    void STDMETHODCALLTYPE OnBufferStart(void*)                 override { ++buffersStarted; }
     void STDMETHODCALLTYPE OnBufferEnd(void*)                   override {}
     void STDMETHODCALLTYPE OnLoopEnd(void*)                     override {}
     void STDMETHODCALLTYPE OnVoiceError(void*, HRESULT)         override {}
@@ -98,6 +111,7 @@ public:
     bool IsVoiceActive(const std::string& voiceId);
     void SetVoiceProtected(const std::string& voiceId, bool protect);
     void FadeVoiceVolume(const std::string& voiceId, float target, int durationMs);
+    void CancelVoiceFade(const std::string& voiceId);
     void SetGlobalVolume(float volume);
 
     // 3D

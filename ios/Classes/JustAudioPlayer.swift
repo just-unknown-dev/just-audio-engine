@@ -29,9 +29,17 @@ private struct Voice {
     let playerNode: AVAudioPlayerNode
     let pitchNode: AVAudioUnitTimePitch
     let panNode: AVAudioMixerNode
+    /// What it plays, to queue again when it is set to loop.
+    let buffer: AVAudioPCMBuffer
     var volume: Float
     var isProtected: Bool
     var effectNodes: [AVAudioNode]
+    var loop: Bool
+    /// Bumped each time [loop] changes: an end scheduled before then is not
+    /// the voice's end.
+    var endTicket = 0
+    /// Bumped by each fade and by cancelFade: an older fade stops.
+    var fadeGeneration = 0
 }
 
 // MARK: - Player
@@ -56,6 +64,15 @@ class JustAudioEnginePlayer: NSObject {
     // MARK: Lifecycle
 
     func initialize() -> Bool {
+        // A hot restart initializes again without having disposed. Start
+        // clean, or the last session's voices play on and a second
+        // environment node is attached beside the first.
+        if let old = environmentNode {
+            dispose()
+            engine.detach(old)
+            environmentNode = nil
+        }
+
         do {
             // Activate audio session on iOS.
             let session = AVAudioSession.sharedInstance()
@@ -99,28 +116,15 @@ class JustAudioEnginePlayer: NSObject {
         sourceCounter += 1
         let sourceId = "src_\(sourceCounter)"
 
-        let normalized = path.hasPrefix("assets/") ? path : "assets/" + path
-        guard let url = Bundle.main.url(forResource: normalized, withExtension: nil) ??
-              Bundle.main.url(forResource: path, withExtension: nil) else {
-            // Try Flutter asset lookup.
-            let key = path.hasPrefix("assets/") ? String(path.dropFirst("assets/".count)) : path
-            if let assetPath = Bundle.main.path(forResource: key, ofType: nil) ??
-               lookupFlutterAsset(key) {
-                return loadFromPath(assetPath, sourceId: sourceId)
-            }
+        // [path] is the asset's key (`assets/…`, `packages/<name>/…`), and
+        // Flutter keeps assets in App.framework's flutter_assets.
+        let url = Bundle.main.bundleURL.appendingPathComponent(
+            FlutterDartProject.lookupKey(forAsset: path))
+        guard FileManager.default.fileExists(atPath: url.path) else {
             print("JustAudioEnginePlayer: asset not found — \(path)")
             return ["sourceId": nil]
         }
         return loadFromURL(url, sourceId: sourceId)
-    }
-
-    private func lookupFlutterAsset(_ key: String) -> String? {
-        let registrar = FlutterLocalNotificationsPlugin()
-        return nil // Resolved at runtime via Flutter's asset bundle.
-    }
-
-    private func loadFromPath(_ path: String, sourceId: String) -> [String: Any?] {
-        return loadFromURL(URL(fileURLWithPath: path), sourceId: sourceId)
     }
 
     private func loadFromURL(_ url: URL, sourceId: String) -> [String: Any?] {
@@ -182,19 +186,21 @@ class JustAudioEnginePlayer: NSObject {
             playerNode: playerNode,
             pitchNode:  pitchNode,
             panNode:    panNode,
+            buffer:     buffer,
             volume:     Float(volume),
             isProtected: false,
-            effectNodes: []
+            effectNodes: [],
+            loop:       loop
         )
         voices[voiceId] = voice
 
-        let loopCount: AVAudioFramePosition = loop ? -1 : 0 // -1 = loop unsupported via scheduleBuffer loop param
-        playerNode.scheduleBuffer(buffer, at: nil, options: loop ? .loops : .interrupts) {
-            if !loop {
-                DispatchQueue.main.async { [weak self] in
-                    self?.voices.removeValue(forKey: voiceId)
-                    self?.streamHandler.emitVoiceEnded(voiceId)
-                }
+        if loop {
+            playerNode.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
+        } else {
+            playerNode.scheduleBuffer(
+                buffer, at: nil, options: .interrupts, completionCallbackType: .dataPlayedBack
+            ) { [weak self] _ in
+                self?.finish(voiceId, ticket: 0)
             }
         }
 
@@ -226,8 +232,29 @@ class JustAudioEnginePlayer: NSObject {
     }
 
     func setLoop(voiceId: String, loop: Bool) {
-        // Rescheduling with loop flag requires stopping and re-queueing the buffer.
-        // For simplicity, log a TODO; full reimplementation would re-schedule.
+        guard var voice = voices[voiceId], voice.loop != loop else { return }
+        voice.loop = loop
+        voice.endTicket += 1
+        let ticket = voice.endTicket
+        voices[voiceId] = voice
+        if loop {
+            // A buffer being played cannot be made to loop: queue the sound
+            // again, looping, behind the pass that is playing.
+            voice.playerNode.scheduleBuffer(voice.buffer, at: nil, options: .loops, completionHandler: nil)
+            return
+        }
+        // Finish the pass that is playing, then end: a frame of silence takes
+        // over at the end of the loop.
+        guard let tail = AVAudioPCMBuffer(pcmFormat: voice.buffer.format, frameCapacity: 1) else { return }
+        tail.frameLength = 1
+        if let channels = tail.floatChannelData {
+            for c in 0..<Int(tail.format.channelCount) { channels[c][0] = 0 }
+        }
+        voice.playerNode.scheduleBuffer(
+            tail, at: nil, options: .interruptsAtLoop, completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            self?.finish(voiceId, ticket: ticket)
+        }
     }
 
     func setPan(voiceId: String, pan: Double) {
@@ -253,7 +280,11 @@ class JustAudioEnginePlayer: NSObject {
     }
 
     func fadeVolume(voiceId: String, target: Double, durationMs: Int) {
-        guard let voice = voices[voiceId] else { return }
+        guard var voice = voices[voiceId] else { return }
+        // A fade already running on this voice stops where it is.
+        voice.fadeGeneration += 1
+        let generation = voice.fadeGeneration
+        voices[voiceId] = voice
         let steps = 50
         let interval = Double(durationMs) / 1000.0 / Double(steps)
         let startVol = Double(voice.volume)
@@ -262,15 +293,21 @@ class JustAudioEnginePlayer: NSObject {
         for i in 1...steps {
             let delay = Double(i) * interval
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                // Cancelled, or another fade took over.
+                guard let self = self, self.voices[voiceId]?.fadeGeneration == generation else { return }
                 let v = (startVol + delta * Double(i)).clamped(to: 0...1)
-                self?.setVolume(voiceId: voiceId, volume: v)
+                self.setVolume(voiceId: voiceId, volume: v)
             }
         }
     }
 
+    func cancelFade(voiceId: String) {
+        voices[voiceId]?.fadeGeneration += 1
+    }
+
     func setGlobalVolume(volume: Double) {
         globalVolume = Float(volume.clamped(to: 0...1))
-        for (voiceId, voice) in voices {
+        for (_, voice) in voices {
             let v = Float((Double(voice.volume) * Double(globalVolume)).clamped(to: 0...1))
             voice.playerNode.volume = v
         }
@@ -293,8 +330,8 @@ class JustAudioEnginePlayer: NSObject {
                        ux: Double, uy: Double, uz: Double) {
         environmentNode?.listenerPosition  = AVAudio3DPoint(x: Float(px), y: Float(py), z: Float(pz))
         environmentNode?.listenerAngularOrientation = AVAudio3DAngularOrientation(
-            yaw: Float(atan2(fx, fz) * 180 / Float.pi),
-            pitch: Float(asin(fy) * 180 / Float.pi),
+            yaw: Float(atan2(fx, fz) * 180 / Double.pi),
+            pitch: Float(asin(fy) * 180 / Double.pi),
             roll: 0
         )
     }
@@ -374,6 +411,20 @@ class JustAudioEnginePlayer: NSObject {
     }
 
     // MARK: Private helpers
+
+    /// A voice's last pass is over: let it go and say so — unless it was set
+    /// to loop, or back, since that pass was scheduled ([ticket] is old), or
+    /// was stopped.
+    private func finish(_ voiceId: String, ticket: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let voice = self.voices[voiceId],
+                  voice.endTicket == ticket, !voice.loop else { return }
+            self.voices.removeValue(forKey: voiceId)
+            self.detachVoice(voice)
+            self.streamHandler.emitVoiceEnded(voiceId)
+        }
+    }
 
     private func detachVoice(_ voice: Voice) {
         engine.detach(voice.playerNode)

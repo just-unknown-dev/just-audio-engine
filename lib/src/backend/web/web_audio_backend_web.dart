@@ -560,7 +560,11 @@ class WebAudioBackend implements AudioBackend {
   // ── Private helpers ──────────────────────────────────────────────────────────
 
   String _assetUrl(String path) {
-    final normalised = path.startsWith('assets/') ? path : 'assets/$path';
+    // A package's asset (`packages/<name>/…`) is already a full key.
+    final normalised =
+        path.startsWith('assets/') || path.startsWith('packages/')
+        ? path
+        : 'assets/$path';
     return 'assets/$normalised'.replaceAll('assets/assets/', 'assets/');
   }
 

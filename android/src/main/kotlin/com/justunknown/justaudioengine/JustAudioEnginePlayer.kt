@@ -40,6 +40,12 @@ class JustAudioEnginePlayer(private val context: Context) {
     /** voiceId → protected flag (resist eviction) */
     private val voiceProtected = ConcurrentHashMap<String, Boolean>()
 
+    /** voiceId → bumped by each fade and by cancelFade: an older fade stops. */
+    private val fadeGenerations = ConcurrentHashMap<String, Int>()
+
+    /** SoundPool sample ID → what a load waiting on it answers (loaded or not). */
+    private val pendingLoads = ConcurrentHashMap<Int, (Boolean) -> Unit>()
+
     // ── MediaPlayer (music/streaming) ─────────────────────────────────────────
 
     /** sourceId → asset path for streaming sources */
@@ -78,6 +84,10 @@ class JustAudioEnginePlayer(private val context: Context) {
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     fun initialize(): Boolean {
+        // A hot restart initializes again without having disposed. Start
+        // clean, or the last session's sounds play on in a pool no one holds.
+        if (soundPool != null || mediaPlayers.isNotEmpty()) dispose()
+
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -88,14 +98,19 @@ class JustAudioEnginePlayer(private val context: Context) {
             .setAudioAttributes(attrs)
             .build()
 
-        soundPool!!.setOnLoadCompleteListener { pool, sampleId, status ->
-            // SoundPool load complete; nothing extra needed here.
+        soundPool!!.setOnLoadCompleteListener { _, sampleId, status ->
+            pendingLoads.remove(sampleId)?.invoke(status == 0)
         }
 
         return true
     }
 
     fun dispose() {
+        // Loads still decoding never finish now: answer them, so nothing in
+        // Dart waits for ever.
+        val waiting = pendingLoads.values.toList()
+        pendingLoads.clear()
+        for (answer in waiting) answer(false)
         soundPool?.release()
         soundPool = null
         for ((_, mp) in mediaPlayers) {
@@ -106,30 +121,42 @@ class JustAudioEnginePlayer(private val context: Context) {
         spStreams.clear()
         streamPaths.clear()
         voiceVolumes.clear()
+        voiceProtected.clear()
+        // Every fade still stepping finds its number gone, and stops.
+        fadeGenerations.clear()
     }
 
     // ── Source management ─────────────────────────────────────────────────────
 
-    fun loadSource(path: String, stream: Boolean): Map<String, Any?> {
+    /**
+     * Loads [path] and answers [done] with its source ID (null if it could
+     * not load) — for a sound effect, once SoundPool has decoded it: one
+     * played before then does not sound ("sample not READY").
+     */
+    fun loadSource(path: String, stream: Boolean, done: (Map<String, Any?>) -> Unit) {
         val sourceId = "src_${sourceCounter.incrementAndGet()}"
 
-        return if (stream) {
+        if (stream) {
             // Streaming: just store the path — MediaPlayer opens it on play.
             streamPaths[sourceId] = path
-            mapOf("sourceId" to sourceId)
-        } else {
-            // SFX: load into SoundPool.
-            val sp = soundPool ?: return mapOf("sourceId" to null)
-            try {
-                // Flutter assets are stored at flutter_assets/<assetKey> inside the APK.
-                val afd: AssetFileDescriptor = context.assets.openFd("flutter_assets/$path")
-                val soundId = sp.load(afd, 1)
-                afd.close()
-                spSounds[sourceId] = soundId
-                mapOf("sourceId" to sourceId)
-            } catch (e: Exception) {
-                mapOf("sourceId" to null)
+            done(mapOf("sourceId" to sourceId))
+            return
+        }
+        // SFX: load into SoundPool.
+        val sp = soundPool ?: run { done(mapOf("sourceId" to null)); return }
+        try {
+            // Flutter assets are stored at flutter_assets/<assetKey> inside the APK.
+            val afd: AssetFileDescriptor = context.assets.openFd("flutter_assets/$path")
+            val soundId = sp.load(afd, 1)
+            afd.close()
+            spSounds[sourceId] = soundId
+            // The listener runs on this (the main) thread, so not before this.
+            pendingLoads[soundId] = { loaded ->
+                if (!loaded) spSounds.remove(sourceId)
+                done(mapOf("sourceId" to if (loaded) sourceId else null))
             }
+        } catch (e: Exception) {
+            done(mapOf("sourceId" to null))
         }
     }
 
@@ -275,13 +302,23 @@ class JustAudioEnginePlayer(private val context: Context) {
         val interval = (durationMs / steps).toLong().coerceAtLeast(16L)
         val start = voiceVolumes[voiceId] ?: return
         val delta = (target.toFloat() - start) / steps
+        // A fade already running on this voice stops where it is.
+        val generation = fadeGenerations.merge(voiceId, 1) { a, b -> a + b }!!
         executor.submit {
             for (i in 1..steps) {
+                // Cancelled, or another fade took over.
+                if (fadeGenerations[voiceId] != generation) return@submit
                 val v = (start + delta * i).coerceIn(0f, 1f)
-                mainHandler.post { setVolume(voiceId, v.toDouble()) }
+                mainHandler.post {
+                    if (fadeGenerations[voiceId] == generation) setVolume(voiceId, v.toDouble())
+                }
                 Thread.sleep(interval)
             }
         }
+    }
+
+    fun cancelFade(voiceId: String) {
+        fadeGenerations.merge(voiceId, 1) { a, b -> a + b }
     }
 
     fun setGlobalVolume(volume: Double) {

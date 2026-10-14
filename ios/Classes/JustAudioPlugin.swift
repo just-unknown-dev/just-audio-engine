@@ -64,6 +64,7 @@ public class JustAudioEnginePlugin: NSObject, FlutterPlugin {
         case "isVoiceActive":   result(["active": p.isVoiceActive(voiceId: args["voiceId"] as! String)])
         case "setProtected":    p.setProtected(voiceId: args["voiceId"] as! String, protect: args["protect"] as! Bool); result(nil)
         case "fadeVolume":      p.fadeVolume(voiceId: args["voiceId"] as! String, target: args["target"] as! Double, durationMs: args["durationMs"] as! Int); result(nil)
+        case "cancelFade":      p.cancelFade(voiceId: args["voiceId"] as! String); result(nil)
         case "setGlobalVolume": p.setGlobalVolume(volume: args["volume"] as! Double); result(nil)
         case "set3DPosition":   p.set3DPosition(voiceId: args["voiceId"] as! String, x: args["x"] as! Double, y: args["y"] as! Double, z: args["z"] as! Double); result(nil)
         case "setListener3D":   p.setListener3D(px: args["px"] as! Double, py: args["py"] as! Double, pz: args["pz"] as! Double, fx: args["fx"] as! Double, fy: args["fy"] as! Double, fz: args["fz"] as! Double, ux: args["ux"] as! Double, uy: args["uy"] as! Double, uz: args["uz"] as! Double); result(nil)

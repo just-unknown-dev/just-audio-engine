@@ -11,10 +11,9 @@ class AudioBus {
 
   AudioBus({
     required this.name,
-    required AudioBackend backend,
+    required this._backend,
     double initialVolume = 1.0,
-  }) : _backend = backend,
-       _volume = initialVolume.clamp(0.0, 1.0);
+  }) : _volume = initialVolume.clamp(0.0, 1.0);
 
   double get volume => _volume;
 

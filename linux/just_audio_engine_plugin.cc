@@ -107,6 +107,7 @@ static FlMethodResponse* handle_method(FlMethodChannel*, FlMethodCall* call, gpo
     }
     if (strcmp(name, "setProtected")  == 0) { p->SetVoiceProtected(str("voiceId"), bln("protect")); return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)); }
     if (strcmp(name, "fadeVolume")    == 0) { p->FadeVoiceVolume(str("voiceId"), (float)dbl("target"), itg("durationMs", 1000)); return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)); }
+    if (strcmp(name, "cancelFade")    == 0) { p->CancelVoiceFade(str("voiceId")); return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)); }
     if (strcmp(name, "setGlobalVolume") == 0) { p->SetGlobalVolume((float)dbl("volume", 1.0)); return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)); }
     if (strcmp(name, "set3DPosition") == 0) { p->SetVoice3DPosition(str("voiceId"), (float)dbl("x"), (float)dbl("y"), (float)dbl("z")); return FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr)); }
     if (strcmp(name, "setListener3D") == 0) {
@@ -183,6 +184,10 @@ JustAudioPlayerLinux::JustAudioPlayerLinux() {}
 JustAudioPlayerLinux::~JustAudioPlayerLinux() { Dispose(); }
 
 bool JustAudioPlayerLinux::Initialize() {
+    // A hot restart initializes again without having disposed. Start clean:
+    // a second StartPoller() over the running thread would std::terminate.
+    if (device_ || context_ || pollerThread_.joinable()) Dispose();
+
     device_  = alcOpenDevice(nullptr);
     if (!device_) return false;
 
@@ -359,18 +364,33 @@ void JustAudioPlayerLinux::SetVoiceProtected(const std::string& voiceId, bool p)
 void JustAudioPlayerLinux::FadeVoiceVolume(
     const std::string& voiceId, float target, int durationMs)
 {
-    std::thread([this, voiceId, target, durationMs]() {
+    int generation = 0;
+    float start = 0;
+    { std::lock_guard<std::mutex> lock(mutex_);
+      auto it = voices_.find(voiceId);
+      if (it == voices_.end()) return;
+      // A fade already running on this voice stops where it is.
+      generation = ++it->second.fadeGeneration;
+      start = it->second.volume; }
+    std::thread([this, voiceId, target, durationMs, generation, start]() {
         const int steps  = 50;
         const int sleepMs = durationMs / steps;
-        float start = 0;
-        { std::lock_guard<std::mutex> lock(mutex_);
-          if (auto it = voices_.find(voiceId); it != voices_.end()) start = it->second.volume; }
-        float delta = (target - start) / steps;
+        const float delta = (target - start) / steps;
         for (int i = 1; i <= steps; ++i) {
-            SetVoiceVolume(voiceId, start + delta * i);
+            { std::lock_guard<std::mutex> lock(mutex_);
+              auto it = voices_.find(voiceId);
+              // Stopped, cancelled, or another fade took over.
+              if (it == voices_.end() || it->second.fadeGeneration != generation) return;
+              it->second.volume = start + delta * i;
+              alSourcef(it->second.source, AL_GAIN, it->second.volume * globalVolume_); }
             std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
         }
     }).detach();
+}
+
+void JustAudioPlayerLinux::CancelVoiceFade(const std::string& voiceId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = voices_.find(voiceId); it != voices_.end()) ++it->second.fadeGeneration;
 }
 
 void JustAudioPlayerLinux::SetGlobalVolume(float v) {
