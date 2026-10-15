@@ -143,14 +143,21 @@ class _AudioExamplePageState extends State<AudioExamplePage> {
   // 4. Spatial 3D audio ──────────────────────────────────────────────────────
 
   Future<void> _playSpatialSfx() async {
-    // Position a sound source 10 units to the right of the origin.
+    // Position a sound source 10 units to the right of the origin: full
+    // volume within 2 units, silent beyond 40, muffled towards the far end.
     _lastSfxId = await _engine.playSfx(
       'assets/audio/ambient.wav',
       loop: true,
       position3d: const Audio3DPosition(10, 0, 0),
+      spatial: const AudioSpatial(
+        minDistance: 2,
+        maxDistance: 40,
+        dopplerLevel: 1,
+        farCutoff: 1500,
+      ),
     );
 
-    // Queued — flushed on the next update() tick.
+    // Applied on the next update() tick, with every 3-D sound placed for it.
     _engine.setListener3D(
       const Audio3DListener(
         position: Audio3DPosition(0, 0, 0),

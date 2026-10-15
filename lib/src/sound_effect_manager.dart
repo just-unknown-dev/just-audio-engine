@@ -22,6 +22,8 @@ class SoundEffectManager {
     double speed = 1.0,
     List<AudioEffect> effects = const [],
     Audio3DPosition? position3d,
+    AudioSpatial spatial = const AudioSpatial(),
+    AudioChannel channel = AudioChannel.sfx,
   }) => _engine.playSfx(
     path,
     volume: volume,
@@ -31,6 +33,8 @@ class SoundEffectManager {
     speed: speed,
     effects: effects,
     position3d: position3d,
+    spatial: spatial,
+    channel: channel,
   );
 
   Future<void> stop(String id) => _engine.stopSfx(id);

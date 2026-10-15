@@ -51,12 +51,17 @@ class JustAudioEnginePlugin : FlutterPlugin, MethodCallHandler {
                 call.argument("loop") ?: false,
                 call.argument("pan") ?: 0.0,
                 call.argument("pitch") ?: 1.0,
-                call.argument("speed") ?: 1.0
+                call.argument("speed") ?: 1.0,
+                // `lowPass` is not read: there is no per-voice filter on Android.
+                call.argument("spatial") ?: false
             ))
             "stop"          -> { p.stop(call.argument("voiceId")!!); result.success(null) }
+            "stopMany"      -> { p.stopMany(ids(call)); result.success(null) }
             "pause"         -> { p.pause(call.argument("voiceId")!!); result.success(null) }
             "resume"        -> { p.resume(call.argument("voiceId")!!); result.success(null) }
             "setVolume"     -> { p.setVolume(call.argument("voiceId")!!, call.argument("volume")!!); result.success(null) }
+            "setVolumes"    -> { p.setVolumes(ids(call), doubles(call.argument("values"))); result.success(null) }
+            "setVoiceMixes" -> { p.setVoiceMixes(ids(call), doubles(call.argument("values"))); result.success(null) }
             "setLoop"       -> { p.setLoop(call.argument("voiceId")!!, call.argument("loop")!!); result.success(null) }
             "setPan"        -> { p.setPan(call.argument("voiceId")!!, call.argument("pan")!!); result.success(null) }
             "setPitch"      -> { p.setPitch(call.argument("voiceId")!!, call.argument("pitch")!!); result.success(null) }
@@ -66,12 +71,25 @@ class JustAudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             "fadeVolume"    -> { p.fadeVolume(call.argument("voiceId")!!, call.argument("target")!!, call.argument("durationMs")!!); result.success(null) }
             "cancelFade"    -> { p.cancelFade(call.argument("voiceId")!!); result.success(null) }
             "setGlobalVolume" -> { p.setGlobalVolume(call.argument("volume")!!); result.success(null) }
-            "set3DPosition" -> { p.set3DPosition(call.argument("voiceId")!!, call.argument("x")!!, call.argument("y")!!, call.argument("z")!!); result.success(null) }
-            "setListener3D" -> { p.setListener3D(call.argument("px")!!, call.argument("py")!!, call.argument("pz")!!, call.argument("fx")!!, call.argument("fy")!!, call.argument("fz")!!); result.success(null) }
             "setEffect"     -> { p.setEffect(call.argument("voiceId")!!, call.argument("effectType")!!, call.argument("params")!!); result.success(null) }
             "clearEffects"  -> { p.clearEffects(call.argument("voiceId")!!); result.success(null) }
             else            -> result.notImplemented()
         }
+    }
+
+    /** The `ids` argument, voice IDs; one that is not a string matches no voice. */
+    private fun ids(call: MethodCall): List<String> =
+        (call.argument<List<*>>("ids") ?: emptyList<Any>()).map { it as? String ?: "" }
+
+    /**
+     * A list of doubles: a Dart Float64List arrives as a DoubleArray, a
+     * List<double> as a list of numbers.
+     */
+    private fun doubles(value: Any?): DoubleArray = when (value) {
+        is DoubleArray -> value
+        is FloatArray -> DoubleArray(value.size) { value[it].toDouble() }
+        is List<*> -> DoubleArray(value.size) { (value[it] as? Number)?.toDouble() ?: 0.0 }
+        else -> DoubleArray(0)
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {

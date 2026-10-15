@@ -1,18 +1,32 @@
 name: just_audio_engine
-description: "High-performance audio processing pipeline for just_game_engine. Supports all platforms with native backends (AVAudioEngine, XAudio2, OpenAL) and Web Audio API."
-version: 1.0.2
+description: "Game audio for Flutter: sound effects, music, streams and 3D sound, worked out in Dart and played natively by XAudio2, AVAudioEngine, OpenAL Soft, SoundPool and Web Audio."
+version: 1.1.0
 homepage: https://github.com/just-unknown-dev/just-audio-engine
 repository: https://github.com/just-unknown-dev/just-audio-engine
 issue_tracker: https://github.com/just-unknown-dev/just-audio-engine/issues
 
+topics:
+  - audio
+  - sound
+  - gamedev
+  - game-engine
+  - spatial-audio
+
 environment:
   sdk: ^3.12.0
+  # Built-in Kotlin on Android (AGP 9.1) needs 3.44.
   flutter: ">=3.44.0"
 
 dependencies:
   flutter:
     sdk: flutter
+  # A web plugin: the app's generated plugin registrant imports it, so an
+  # app using this package on the web needs it.
+  flutter_web_plugins:
+    sdk: flutter
+  # The voice pool's buffers and its memory profile.
   just_memory: ^0.1.0
+  # The web backend talks to the Web Audio API through it (no dart:html).
   web: ^1.1.1
 
 dev_dependencies:
@@ -21,6 +35,10 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 
 flutter:
+  # One native player per platform, each answering the same method channel
+  # (com.justunknown.justaudioengine/methods); 3D sound is worked out in
+  # Dart, so every player only applies each voice's volume, pan, pitch and
+  # low-pass. The web plugin is Dart: the Web Audio API.
   plugin:
     platforms:
       android:

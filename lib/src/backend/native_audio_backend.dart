@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 
 import 'audio_backend.dart';
 import '../audio_effect.dart';
-import '../audio_3d.dart';
 
 /// Platform-channel bridge to the native audio plugin.
 ///
@@ -47,6 +46,10 @@ class NativeAudioBackend implements AudioBackend {
     } on PlatformException catch (e) {
       debugPrint('NativeAudioBackend: initialize failed — ${e.message}');
       return false;
+    } on MissingPluginException {
+      // No audio plugin here (a test, a headless run): no audio, no crash.
+      debugPrint('NativeAudioBackend: no audio plugin on this platform');
+      return false;
     }
   }
 
@@ -74,6 +77,8 @@ class NativeAudioBackend implements AudioBackend {
     } on PlatformException catch (e) {
       debugPrint('NativeAudioBackend: loadSource($path) error — ${e.message}');
       return null;
+    } on MissingPluginException {
+      return null;
     }
   }
 
@@ -93,6 +98,8 @@ class NativeAudioBackend implements AudioBackend {
     double pitch = 1.0,
     double speed = 1.0,
     String busName = 'sfx', // bus routing applied Dart-side; ignored by native
+    bool spatial = false,
+    double lowPass = 0,
   }) async {
     try {
       final result = await _kMethod.invokeMapMethod<String, dynamic>('play', {
@@ -102,10 +109,14 @@ class NativeAudioBackend implements AudioBackend {
         'pan': pan,
         'pitch': pitch,
         'speed': speed,
+        'spatial': spatial,
+        'lowPass': lowPass,
       });
       return result?['voiceId'] as String?;
     } on PlatformException catch (e) {
       debugPrint('NativeAudioBackend: play error — ${e.message}');
+      return null;
+    } on MissingPluginException {
       return null;
     }
   }
@@ -152,6 +163,8 @@ class NativeAudioBackend implements AudioBackend {
       return result?['active'] as bool? ?? false;
     } on PlatformException {
       return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 
@@ -176,18 +189,25 @@ class NativeAudioBackend implements AudioBackend {
   // ── Bulk operations ──────────────────────────────────────────────────────────
 
   @override
-  Future<void> stopVoices(List<String> voiceIds) =>
-      Future.wait(voiceIds.map((id) => _safeInvoke('stop', {'voiceId': id})));
+  Future<void> stopVoices(List<String> voiceIds) async {
+    if (voiceIds.isEmpty) return;
+    await _safeInvoke('stopMany', {'ids': List<String>.of(voiceIds)});
+  }
 
   @override
-  Future<void> setBulkVoiceVolumes(Map<String, double> volumes) => Future.wait(
-    volumes.entries
-        .map(
-          (e) =>
-              _safeInvoke('setVolume', {'voiceId': e.key, 'volume': e.value}),
-        )
-        .toList(),
-  );
+  Future<void> setBulkVoiceVolumes(Map<String, double> volumes) async {
+    if (volumes.isEmpty) return;
+    await _safeInvoke('setVolumes', {
+      'ids': volumes.keys.toList(),
+      'values': Float64List.fromList(volumes.values.toList()),
+    });
+  }
+
+  @override
+  Future<void> setVoiceMixes(List<String> voiceIds, Float64List mixes) async {
+    if (voiceIds.isEmpty) return;
+    await _safeInvoke('setVoiceMixes', {'ids': voiceIds, 'values': mixes});
+  }
   // ── Global & bus ────────────────────────────────────────────────────────────
 
   @override
@@ -200,16 +220,6 @@ class NativeAudioBackend implements AudioBackend {
     // before every playVoice call. There is no native mixer bus to update, so
     // this is intentionally a no-op on native platforms.
   }
-
-  // ── Spatial audio ────────────────────────────────────────────────────────────
-
-  @override
-  Future<void> setVoice3DPosition(String voiceId, Audio3DPosition position) =>
-      _safeInvoke('set3DPosition', {'voiceId': voiceId, ...position.toMap()});
-
-  @override
-  Future<void> setListener3D(Audio3DListener listener) =>
-      _safeInvoke('setListener3D', listener.toMap());
 
   // ── DSP effects ──────────────────────────────────────────────────────────────
 

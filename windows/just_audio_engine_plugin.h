@@ -4,7 +4,6 @@
 #define NOMINMAX
 #include <windows.h>
 #include <xaudio2.h>
-#include <x3daudio.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -48,6 +47,14 @@ struct AudioVoice {
     IXAudio2SourceVoice* xvoice   = nullptr;
     std::string          sourceId;
     float                volume   = 1.0f;
+    float                pan      = 0.0f;
+    float                pitch    = 1.0f;
+    float                speed    = 1.0f;
+    WORD                 channels = 1;
+    DWORD                sampleRate = 48000;
+    // Placed by SetVoiceMixes: a stereo source folds to a point, and the
+    // voice has a low-pass filter for muffling.
+    bool                 spatial  = false;
     bool                 loop     = false;
     bool                 isProtected = false;
     bool                 active   = true;
@@ -99,7 +106,8 @@ public:
 
     // Voice
     std::string PlayVoice(const std::string& sourceId,
-                          float volume, bool loop, float pan, float pitch, float speed);
+                          float volume, bool loop, float pan, float pitch, float speed,
+                          bool spatial, float lowPass);
     void StopVoice(const std::string& voiceId);
     void PauseVoice(const std::string& voiceId);
     void ResumeVoice(const std::string& voiceId);
@@ -114,11 +122,12 @@ public:
     void CancelVoiceFade(const std::string& voiceId);
     void SetGlobalVolume(float volume);
 
-    // 3D
-    void SetVoice3DPosition(const std::string& voiceId, float x, float y, float z);
-    void SetListener3D(float px, float py, float pz,
-                       float fx, float fy, float fz,
-                       float ux, float uy, float uz);
+    // Batches: each id with its values, in order. SetVoiceMixes takes four
+    // per voice — gain, pan, pitch, low-pass cutoff (Hz, 0 = open) — and
+    // applies the whole batch in one XAudio2 operation set.
+    void SetVoiceMixes(const std::vector<std::string>& ids, const std::vector<double>& values);
+    void SetVolumes(const std::vector<std::string>& ids, const std::vector<double>& values);
+    void StopVoices(const std::vector<std::string>& ids);
 
     // Effects
     void SetEffect(const std::string& voiceId, const std::string& effectType,
@@ -133,7 +142,9 @@ public:
 private:
     Microsoft::WRL::ComPtr<IXAudio2>  xaudio2_;
     IXAudio2MasteringVoice*           masterVoice_ = nullptr;
-    X3DAUDIO_HANDLE                   x3dHandle_{};
+    UINT32                            masterChannels_ = 2;
+    // The last XAudio2 operation set used; 0 (commit now) is never one.
+    UINT32                            operationSet_ = 0;
 
     std::map<std::string, std::shared_ptr<AudioSource>>  sources_;
     std::map<std::string, std::shared_ptr<AudioVoice>>   voices_;
@@ -155,6 +166,12 @@ private:
 
     bool LoadPCMFromFile(const std::string& assetPath, AudioSource& out, std::string& errOut);
     void EmitVoiceEnded(const std::string& voiceId);
+    // With mutex_ held: route [voice]'s channels for its pan, set its
+    // playback rate, set its low-pass.
+    void ApplyPan(AudioVoice& voice, UINT32 operationSet = XAUDIO2_COMMIT_NOW);
+    void ApplyRate(AudioVoice& voice, UINT32 operationSet = XAUDIO2_COMMIT_NOW);
+    void ApplyLowPass(AudioVoice& voice, float hz, UINT32 operationSet = XAUDIO2_COMMIT_NOW);
+    void StopVoiceLocked(const std::string& voiceId);
 
 public:
     std::string lastError_;  // Last error detail from LoadPCMFromFile, sent back to Dart.

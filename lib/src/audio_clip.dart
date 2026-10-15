@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'backend/audio_backend.dart';
 import 'enums.dart';
 import 'audio_effect.dart';
-import 'audio_3d.dart';
 
 /// A single audio asset that can be loaded, played, paused, and stopped.
 ///
@@ -38,6 +37,13 @@ class AudioClip {
   void injectIds(String? sourceId, String? voiceId) {
     _sourceId = sourceId;
     _voiceId = voiceId;
+  }
+
+  /// Told by [AudioEngine] that the voice played to its end (or was taken
+  /// for another): the clip is stopped, and holds no voice.
+  void markEnded() {
+    _voiceId = null;
+    state = AudioState.stopped;
   }
 
   AudioClip({
@@ -126,12 +132,6 @@ class AudioClip {
   Future<void> setSpeed(double speed) async {
     if (_voiceId != null) {
       await _backend?.setVoiceSpeed(_voiceId!, speed.clamp(0.01, 8.0));
-    }
-  }
-
-  Future<void> set3DPosition(Audio3DPosition position) async {
-    if (_voiceId != null) {
-      await _backend?.setVoice3DPosition(_voiceId!, position);
     }
   }
 

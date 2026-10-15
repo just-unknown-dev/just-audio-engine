@@ -7,7 +7,6 @@ import 'package:web/web.dart' as web;
 
 import '../audio_backend.dart';
 import '../../audio_effect.dart';
-import '../../audio_3d.dart';
 import '../../enums.dart';
 
 // Extension to call JavaScript's Float32Array.prototype.set()
@@ -30,7 +29,10 @@ class WebAudioBackendPlugin {
 /// A single active voice in the Web Audio graph.
 ///
 /// Signal path:
-///   sourceNode → gainNode → [effectNodes] → pannerNode → busGain → masterGain → destination
+///   sourceNode → gainNode → [effectNodes] → [lowPass] → panner → bus → master → destination
+///
+/// A spatial voice's panner takes one channel (a stereo source is folded to
+/// mono before it pans) and it has a [lowPass] filter for muffling.
 class _WebVoice {
   final String voiceId;
 
@@ -39,12 +41,10 @@ class _WebVoice {
   final String sourceId;
 
   web.AudioBufferSourceNode sourceNode;
-  web.GainNode gainNode;
-  web.StereoPannerNode? stereoPanner;
-  web.PannerNode? spatialPanner;
+  final web.GainNode gainNode;
+  final web.StereoPannerNode panner;
+  final web.BiquadFilterNode? lowPass;
   final List<web.AudioNode> effectNodes = [];
-  web.AudioNode get outputNode =>
-      effectNodes.isNotEmpty ? effectNodes.last : gainNode;
 
   double volume;
 
@@ -67,7 +67,7 @@ class _WebVoice {
   bool isPaused = false;
 
   /// Name of the [WebAudioBackend._busGains] entry this voice routes to.
-  final String busName;
+  String busName;
 
   _WebVoice({
     required this.voiceId,
@@ -75,7 +75,8 @@ class _WebVoice {
     required this.busName,
     required this.sourceNode,
     required this.gainNode,
-    this.stereoPanner,
+    required this.panner,
+    this.lowPass,
     this.volume = 1.0,
     this.speed = 1.0,
     this.pitch = 1.0,
@@ -88,7 +89,9 @@ class _WebVoice {
 class WebAudioBackend implements AudioBackend {
   web.AudioContext? _ctx;
 
-  /// Per-channel (AudioChannel name) GainNodes, created after init.
+  /// Per-channel (AudioChannel name) GainNodes, created after init. They
+  /// stay at unity: AudioEngine applies channel volumes to each voice, the
+  /// same on every platform.
   final Map<String, web.GainNode> _busGains = {};
   web.GainNode? _masterGain;
 
@@ -103,6 +106,11 @@ class WebAudioBackend implements AudioBackend {
 
   int _voiceCounter = 0;
   int _sourceCounter = 0;
+
+  /// How fast a placed voice glides to a new gain, pan, pitch or cutoff:
+  /// the time constant of [web.AudioParam.setTargetAtTime], short enough to
+  /// follow a frame's move, long enough not to click.
+  static const double _glideSeconds = 0.015;
 
   @override
   Stream<String> get voiceEndedStream => _voiceEndedCtrl.stream;
@@ -191,6 +199,8 @@ class WebAudioBackend implements AudioBackend {
     double pitch = 1.0,
     double speed = 1.0,
     String busName = 'sfx',
+    bool spatial = false,
+    double lowPass = 0,
   }) async {
     final ctx = _ctx;
     final buffer = _sources[sourceId];
@@ -208,16 +218,24 @@ class WebAudioBackend implements AudioBackend {
     final gain = ctx.createGain();
     gain.gain.value = volume;
 
-    // Stereo panner (2D pan)
+    // Stereo panner: equal power for a mono input. A spatial voice's takes
+    // one channel, folding a stereo source to a point.
     final panner = ctx.createStereoPanner();
+    if (spatial) {
+      panner.channelCount = 1;
+      panner.channelCountMode = 'explicit';
+    }
     panner.pan.value = pan.clamp(-1.0, 1.0);
 
-    // Connect: source → gain → panner → [bus or master]
-    source.connect(gain);
-    gain.connect(panner);
+    web.BiquadFilterNode? filter;
+    if (spatial) {
+      filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.Q.value = 0.7071; // Butterworth: no bump at the cutoff.
+      filter.frequency.value = _cutoff(ctx, lowPass);
+    }
 
-    final busNode = _busGains[busName] ?? _masterGain!;
-    panner.connect(busNode);
+    source.connect(gain);
 
     final voice = _WebVoice(
       voiceId: voiceId,
@@ -225,21 +243,18 @@ class WebAudioBackend implements AudioBackend {
       busName: busName,
       sourceNode: source,
       gainNode: gain,
-      stereoPanner: panner,
+      panner: panner,
+      lowPass: filter,
       volume: volume,
       speed: speed,
       pitch: pitch,
       loop: loop,
     );
+    _wire(voice);
     voice.startTime = ctx.currentTime;
     _voices[voiceId] = voice;
 
-    // Natural-end callback
-    source.onended = (web.Event _) {
-      _voices.remove(voiceId);
-      if (!_voiceEndedCtrl.isClosed) _voiceEndedCtrl.add(voiceId);
-    }.toJS;
-
+    _listenForEnd(voice);
     source.start(0);
     return voiceId;
   }
@@ -248,10 +263,7 @@ class WebAudioBackend implements AudioBackend {
   Future<void> stopVoice(String voiceId) async {
     final voice = _voices.remove(voiceId);
     if (voice == null) return;
-    try {
-      voice.sourceNode.onended = null;
-      voice.sourceNode.stop(0);
-    } catch (_) {}
+    _silence(voice);
   }
 
   @override
@@ -291,11 +303,7 @@ class WebAudioBackend implements AudioBackend {
     voice.isPaused = false;
     voice.startTime = ctx.currentTime;
 
-    newSource.onended = (web.Event _) {
-      _voices.remove(voiceId);
-      if (!_voiceEndedCtrl.isClosed) _voiceEndedCtrl.add(voiceId);
-    }.toJS;
-
+    _listenForEnd(voice);
     newSource.start(0, voice.pauseOffset);
   }
 
@@ -318,7 +326,7 @@ class WebAudioBackend implements AudioBackend {
   @override
   Future<void> setVoicePan(String voiceId, double pan) async {
     final voice = _voices[voiceId];
-    voice?.stereoPanner?.pan.value = pan.clamp(-1.0, 1.0);
+    voice?.panner.pan.value = pan.clamp(-1.0, 1.0);
   }
 
   @override
@@ -361,11 +369,13 @@ class WebAudioBackend implements AudioBackend {
     final voice = _voices[voiceId];
     if (ctx == null || voice == null) return;
 
-    final endTime = ctx.currentTime + duration.inMilliseconds / 1000.0;
-    voice.gainNode.gain.linearRampToValueAtTime(
-      target.clamp(0.0, 1.0),
-      endTime,
-    );
+    // From where the gain is now, whatever ramp was running.
+    final now = ctx.currentTime;
+    final gain = voice.gainNode.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    final endTime = now + duration.inMilliseconds / 1000.0;
+    gain.linearRampToValueAtTime(target.clamp(0.0, 1.0), endTime);
     voice.volume = target;
   }
 
@@ -384,11 +394,7 @@ class WebAudioBackend implements AudioBackend {
     // Web Audio JS calls are synchronous; iterate without per-call await.
     for (final id in List<String>.from(voiceIds)) {
       final voice = _voices.remove(id);
-      if (voice == null) continue;
-      try {
-        voice.sourceNode.onended = null;
-        voice.sourceNode.stop(0);
-      } catch (_) {}
+      if (voice != null) _silence(voice);
     }
   }
 
@@ -402,6 +408,27 @@ class WebAudioBackend implements AudioBackend {
     }
   }
 
+  @override
+  Future<void> setVoiceMixes(List<String> voiceIds, Float64List mixes) async {
+    final ctx = _ctx;
+    if (ctx == null) return;
+    final now = ctx.currentTime;
+    for (var i = 0; i < voiceIds.length; i++) {
+      final voice = _voices[voiceIds[i]];
+      if (voice == null) continue;
+      final at = i * AudioBackend.mixStride;
+      voice.volume = mixes[at].clamp(0.0, 1.0);
+      voice.pitch = mixes[at + 2];
+      // Each glides there, so a sound moving every frame does not click.
+      _glide(voice.gainNode.gain, voice.volume, now);
+      _glide(voice.panner.pan, mixes[at + 1].clamp(-1.0, 1.0), now);
+      _glide(voice.sourceNode.playbackRate, voice.speed * voice.pitch, now);
+      if (voice.lowPass case final filter?) {
+        _glide(filter.frequency, _cutoff(ctx, mixes[at + 3]), now);
+      }
+    }
+  }
+
   // ── Global & bus ────────────────────────────────────────────────────────────
 
   @override
@@ -409,71 +436,17 @@ class WebAudioBackend implements AudioBackend {
     _masterGain?.gain.value = volume.clamp(0.0, 1.0);
   }
 
-  /// Sets the gain for a named bus (e.g., 'sfx', 'music').
+  /// Bus nodes stay at unity: AudioEngine has already scaled each voice by
+  /// its channel's volume, as on every other platform.
   @override
-  Future<void> setBusVolume(String name, double volume) async {
-    _busGains[name]?.gain.value = volume.clamp(0.0, 1.0);
-  }
+  Future<void> setBusVolume(String name, double volume) async {}
 
   /// Routes voice output to the named bus instead of master.
   void routeVoiceToBus(String voiceId, String busName) {
     final voice = _voices[voiceId];
-    final bus = _busGains[busName] ?? _masterGain;
-    if (voice == null || bus == null) return;
-
-    // Reconnect panner (or gainNode if no panner) → target bus.
-    final out = voice.stereoPanner ?? voice.gainNode as web.AudioNode;
-    out.disconnect();
-    out.connect(bus);
-  }
-
-  // ── Spatial audio ────────────────────────────────────────────────────────────
-
-  @override
-  Future<void> setVoice3DPosition(
-    String voiceId,
-    Audio3DPosition position,
-  ) async {
-    final ctx = _ctx;
-    final voice = _voices[voiceId];
-    if (ctx == null || voice == null) return;
-
-    // Upgrade to 3D panner on first use.
-    if (voice.spatialPanner == null) {
-      final panner3d = ctx.createPanner();
-      panner3d.panningModel = 'HRTF';
-      panner3d.distanceModel = 'inverse';
-
-      // Reconnect: gain → panner3d → bus
-      voice.gainNode.disconnect();
-      voice.stereoPanner?.disconnect();
-      voice.gainNode.connect(panner3d);
-      final busNode = _busGains[voice.busName] ?? _masterGain!;
-      panner3d.connect(busNode);
-      voice.spatialPanner = panner3d;
-    }
-
-    final p = voice.spatialPanner!;
-    p.positionX.value = position.x;
-    p.positionY.value = position.y;
-    p.positionZ.value = position.z;
-  }
-
-  @override
-  Future<void> setListener3D(Audio3DListener listener) async {
-    final ctx = _ctx;
-    if (ctx == null) return;
-
-    final l = ctx.listener;
-    l.positionX.value = listener.position.x;
-    l.positionY.value = listener.position.y;
-    l.positionZ.value = listener.position.z;
-    l.forwardX.value = listener.forward.x;
-    l.forwardY.value = listener.forward.y;
-    l.forwardZ.value = listener.forward.z;
-    l.upX.value = listener.up.x;
-    l.upY.value = listener.up.y;
-    l.upZ.value = listener.up.z;
+    if (voice == null) return;
+    voice.busName = busName;
+    _wire(voice);
   }
 
   // ── DSP effects ──────────────────────────────────────────────────────────────
@@ -485,7 +458,7 @@ class WebAudioBackend implements AudioBackend {
     if (ctx == null || voice == null) return;
 
     // Remove previous effects first.
-    await clearVoiceEffects(voiceId);
+    _dropEffects(voice);
 
     web.AudioNode? effectNode;
 
@@ -531,33 +504,76 @@ class WebAudioBackend implements AudioBackend {
         return;
     }
 
-    // Re-wire: gainNode → effectNode → bus
-    voice.gainNode.disconnect();
-    voice.gainNode.connect(effectNode);
-    final busNode = _busGains[voice.busName] ?? _masterGain!;
-    effectNode.connect(busNode);
-    voice.effectNodes
-      ..clear()
-      ..add(effectNode);
+    voice.effectNodes.add(effectNode);
+    _wire(voice);
   }
 
   @override
   Future<void> clearVoiceEffects(String voiceId) async {
     final voice = _voices[voiceId];
     if (voice == null) return;
-
-    for (final n in voice.effectNodes) {
-      n.disconnect();
-    }
-    voice.effectNodes.clear();
-
-    // Reconnect gain → bus directly.
-    voice.gainNode.disconnect();
-    final busNode = _busGains[voice.busName] ?? _masterGain!;
-    (voice.stereoPanner ?? voice.gainNode as web.AudioNode).connect(busNode);
+    _dropEffects(voice);
+    _wire(voice);
   }
 
   // ── Private helpers ──────────────────────────────────────────────────────────
+
+  /// Connects [voice]'s chain, in order — gain → effects → low-pass →
+  /// panner → its bus — after cutting whatever it was connected to.
+  void _wire(_WebVoice voice) {
+    final chain = <web.AudioNode>[
+      voice.gainNode,
+      ...voice.effectNodes,
+      ?voice.lowPass,
+      voice.panner,
+    ];
+    for (final node in chain) {
+      node.disconnect();
+    }
+    for (var i = 0; i + 1 < chain.length; i++) {
+      chain[i].connect(chain[i + 1]);
+    }
+    chain.last.connect(_busGains[voice.busName] ?? _masterGain!);
+  }
+
+  void _dropEffects(_WebVoice voice) {
+    for (final node in voice.effectNodes) {
+      node.disconnect();
+    }
+    voice.effectNodes.clear();
+  }
+
+  /// When [voice]'s source plays to its end: the voice goes, and says so.
+  void _listenForEnd(_WebVoice voice) {
+    voice.sourceNode.onended = (web.Event _) {
+      if (_voices[voice.voiceId] != voice) return;
+      _voices.remove(voice.voiceId);
+      voice.panner.disconnect();
+      if (!_voiceEndedCtrl.isClosed) _voiceEndedCtrl.add(voice.voiceId);
+    }.toJS;
+  }
+
+  /// Stops [voice]'s source and takes it out of the graph, without an
+  /// ended event.
+  void _silence(_WebVoice voice) {
+    try {
+      voice.sourceNode.onended = null;
+      voice.sourceNode.stop(0);
+    } catch (_) {}
+    voice.panner.disconnect();
+  }
+
+  /// Moves [param] smoothly to [value], from where it is now.
+  void _glide(web.AudioParam param, double value, double now) {
+    param.cancelScheduledValues(now);
+    param.setTargetAtTime(value, now, _glideSeconds);
+  }
+
+  /// [hz] as a low-pass frequency: 0 (open) is the top of the band.
+  double _cutoff(web.AudioContext ctx, double hz) {
+    final nyquist = ctx.sampleRate / 2;
+    return hz <= 0 ? nyquist : math.min(hz, nyquist);
+  }
 
   String _assetUrl(String path) {
     // A package's asset (`packages/<name>/…`) is already a full key.

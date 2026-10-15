@@ -1,11 +1,20 @@
+import 'dart:typed_data';
+
 import '../audio_effect.dart';
-import '../audio_3d.dart';
 
 /// Abstract contract every platform backend must implement.
 ///
 /// All async methods return quietly (no exception thrown) when the backend
 /// is not initialized or when an invalid ID is passed.
+///
+/// Volumes here are a voice's own: the global volume ([setGlobalVolume]) is
+/// applied once, by the backend, on top of them. 3-D audio is worked out by
+/// `AudioEngine`, which places a voice with [setVoiceMixes]; a backend knows
+/// nothing of positions or a listener.
 abstract interface class AudioBackend {
+  /// Values per voice in a [setVoiceMixes] batch: gain, pan, pitch, low-pass.
+  static const int mixStride = 4;
+
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
   /// Initializes the native audio engine. Returns [true] on success.
@@ -27,9 +36,12 @@ abstract interface class AudioBackend {
 
   /// Starts playback of [sourceId] and returns an opaque [voiceId].
   ///
-  /// [busName] routes the voice to the named mixer bus (e.g. 'sfx', 'music').
-  /// On native platforms the bus is applied Dart-side; on web the voice is
-  /// wired to the matching [GainNode] in the Web Audio graph.
+  /// [busName] routes the voice to the named mixer bus (e.g. 'sfx', 'music')
+  /// on the web; native platforms have no buses.
+  ///
+  /// A [spatial] voice is placed by [setVoiceMixes]: a stereo source is
+  /// folded to mono first, so it pans as a point, and it can be muffled — it
+  /// starts with [lowPass] as its low-pass cutoff in Hz (0 = open).
   Future<String?> playVoice(
     String sourceId, {
     double volume = 1.0,
@@ -38,6 +50,8 @@ abstract interface class AudioBackend {
     double pitch = 1.0,
     double speed = 1.0,
     String busName = 'sfx',
+    bool spatial = false,
+    double lowPass = 0,
   });
 
   /// Stops and frees the voice immediately.
@@ -56,6 +70,9 @@ abstract interface class AudioBackend {
   Future<void> setVoiceLoop(String voiceId, {required bool loop});
 
   /// Stereo pan: -1.0 = full left, 0 = centre, 1.0 = full right.
+  ///
+  /// A mono (or spatial) voice pans at equal power — 0.707 to each side at
+  /// the centre; a stereo one is balanced — passed through at the centre.
   Future<void> setVoicePan(String voiceId, double pan);
 
   /// Pitch multiplier: 1.0 = original, 2.0 = one octave up.
@@ -89,21 +106,23 @@ abstract interface class AudioBackend {
   /// Sets the gain for multiple voices in one batch call.
   Future<void> setBulkVoiceVolumes(Map<String, double> volumes);
 
+  /// Places spatial voices, all in one call: for each of [voiceIds], in
+  /// order, [mixes] holds [mixStride] values — the voice's gain (as
+  /// [setVoiceVolume] sets it, stopping any fade), pan (−1..1), pitch (as
+  /// [setVoicePitch] sets it) and low-pass cutoff in Hz (0 = open). Voices
+  /// that have gone are skipped.
+  Future<void> setVoiceMixes(List<String> voiceIds, Float64List mixes);
+
   // ── Global & bus ──────────────────────────────────────────────────────────
 
   /// Sets the master gain applied to all voices.
   Future<void> setGlobalVolume(double volume);
 
-  /// Sets the gain for a named channel bus (e.g. 'sfx', 'music', 'ambient').
+  /// Told a named channel bus's volume (e.g. 'sfx', 'music', 'ambient').
+  ///
+  /// `AudioEngine` applies channel volumes to every voice itself, the same
+  /// on every platform, so a backend must not apply this again.
   Future<void> setBusVolume(String name, double volume);
-
-  // ── Spatial audio ─────────────────────────────────────────────────────────
-
-  /// Positions a voice in 3D space.
-  Future<void> setVoice3DPosition(String voiceId, Audio3DPosition position);
-
-  /// Updates the listener position and orientation.
-  Future<void> setListener3D(Audio3DListener listener);
 
   // ── DSP effects ───────────────────────────────────────────────────────────
 

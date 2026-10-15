@@ -25,9 +25,14 @@ class JustAudioEventHandler: NSObject, FlutterStreamHandler {
 
 // MARK: - Voice
 
+/// A voice's chain: playerNode → pitchNode → [lowPassNode] → [effect] →
+/// panNode → mainMixer. Its volume is panNode's output volume and its pan
+/// is panNode's pan into the main mixer — each set in that one place only.
 private struct Voice {
     let playerNode: AVAudioPlayerNode
     let pitchNode: AVAudioUnitTimePitch
+    /// Spatial voices only: the low-pass that muffles them with distance.
+    let lowPassNode: AVAudioUnitEQ?
     let panNode: AVAudioMixerNode
     /// What it plays, to queue again when it is set to loop.
     let buffer: AVAudioPCMBuffer
@@ -38,8 +43,16 @@ private struct Voice {
     /// Bumped each time [loop] changes: an end scheduled before then is not
     /// the voice's end.
     var endTicket = 0
-    /// Bumped by each fade and by cancelFade: an older fade stops.
+    /// Bumped by each fade, by cancelFade and by setVoiceMixes: an older
+    /// fade stops.
     var fadeGeneration = 0
+
+    /// The last node of the voice's own chain: effects go in after it,
+    /// ahead of panNode.
+    var preEffects: AVAudioNode {
+        if let lowPass = lowPassNode { return lowPass }
+        return pitchNode
+    }
 }
 
 // MARK: - Player
@@ -47,7 +60,6 @@ private struct Voice {
 class JustAudioEnginePlayer: NSObject {
 
     private var engine = AVAudioEngine()
-    private var environmentNode: AVAudioEnvironmentNode?
 
     /// sourceId → AVAudioPCMBuffer
     private var buffers: [String: AVAudioPCMBuffer] = [:]
@@ -65,12 +77,9 @@ class JustAudioEnginePlayer: NSObject {
 
     func initialize() -> Bool {
         // A hot restart initializes again without having disposed. Start
-        // clean, or the last session's voices play on and a second
-        // environment node is attached beside the first.
-        if let old = environmentNode {
+        // clean, or the last session's voices play on.
+        if engine.isRunning || !voices.isEmpty || !buffers.isEmpty {
             dispose()
-            engine.detach(old)
-            environmentNode = nil
         }
 
         do {
@@ -82,11 +91,9 @@ class JustAudioEnginePlayer: NSObject {
             print("JustAudioEnginePlayer: AVAudioSession error — \(error)")
         }
 
-        // Attach a 3D environment node.
-        let env = AVAudioEnvironmentNode()
-        engine.attach(env)
-        engine.connect(env, to: engine.mainMixerNode, format: nil)
-        environmentNode = env
+        // The global volume is applied once, here at the main mixer — never
+        // in a voice.
+        engine.mainMixerNode.outputVolume = globalVolume
 
         do {
             try engine.start()
@@ -100,10 +107,7 @@ class JustAudioEnginePlayer: NSObject {
     func dispose() {
         for (_, voice) in voices {
             voice.playerNode.stop()
-            engine.detach(voice.playerNode)
-            engine.detach(voice.pitchNode)
-            engine.detach(voice.panNode)
-            for node in voice.effectNodes { engine.detach(node) }
+            detachVoice(voice)
         }
         voices.removeAll()
         buffers.removeAll()
@@ -156,7 +160,9 @@ class JustAudioEnginePlayer: NSObject {
         loop: Bool,
         pan: Double,
         pitch: Double,
-        speed: Double
+        speed: Double,
+        spatial: Bool,
+        lowPass: Double
     ) -> [String: Any?] {
         guard let buffer = buffers[sourceId] else { return ["voiceId": nil] }
 
@@ -164,33 +170,50 @@ class JustAudioEnginePlayer: NSObject {
         let voiceId = "v_\(voiceCounter)"
 
         // Build signal chain:
-        // playerNode → pitchNode → panNode → mainMixer
+        // playerNode → pitchNode → [lowPassNode] → panNode → mainMixer
         let playerNode = AVAudioPlayerNode()
         let pitchNode  = AVAudioUnitTimePitch()
         let panNode    = AVAudioMixerNode()
+        // A spatial voice gets its low-pass now, open or not, so that
+        // setVoiceMixes can close it later; any other voice never has one.
+        let lowPassNode: AVAudioUnitEQ? = spatial ? AVAudioUnitEQ(numberOfBands: 1) : nil
 
-        pitchNode.pitch  = Float(pitch)  * 1200 - 1200  // cents: pitch=1→0¢,  2→+1200¢
-        pitchNode.rate   = Float(speed)
-        panNode.pan      = Float(pan).clamped(to: -1...1)
-        panNode.outputVolume = Float((volume * Double(globalVolume)).clamped(to: 0...1))
+        pitchNode.pitch = cents(forPitch: pitch)
+        pitchNode.rate  = rate(forSpeed: speed)
 
         engine.attach(playerNode)
         engine.attach(pitchNode)
         engine.attach(panNode)
 
-        engine.connect(playerNode, to: pitchNode,  format: buffer.format)
-        engine.connect(pitchNode,  to: panNode,    format: buffer.format)
-        engine.connect(panNode,    to: engine.mainMixerNode, format: nil)
+        engine.connect(playerNode, to: pitchNode, format: buffer.format)
+        if let lp = lowPassNode {
+            lp.bands[0].filterType = .lowPass
+            setLowPass(lp, cutoff: lowPass, sampleRate: buffer.format.sampleRate)
+            engine.attach(lp)
+            engine.connect(pitchNode, to: lp,      format: buffer.format)
+            engine.connect(lp,        to: panNode, format: buffer.format)
+        } else {
+            engine.connect(pitchNode, to: panNode, format: buffer.format)
+        }
+        // Wired once, here: a spatial voice reaches the main mixer in mono,
+        // so a stereo source is folded and then panned as a point.
+        engine.connect(panNode, to: engine.mainMixerNode,
+                       format: mixFormat(of: buffer.format, spatial: spatial))
+
+        let vol = Float(volume.clamped(to: 0...1))
+        panNode.pan          = Float(pan).clamped(to: -1...1)
+        panNode.outputVolume = vol
 
         let voice = Voice(
-            playerNode: playerNode,
-            pitchNode:  pitchNode,
-            panNode:    panNode,
-            buffer:     buffer,
-            volume:     Float(volume),
+            playerNode:  playerNode,
+            pitchNode:   pitchNode,
+            lowPassNode: lowPassNode,
+            panNode:     panNode,
+            buffer:      buffer,
+            volume:      vol,
             isProtected: false,
             effectNodes: [],
-            loop:       loop
+            loop:        loop
         )
         voices[voiceId] = voice
 
@@ -204,7 +227,6 @@ class JustAudioEnginePlayer: NSObject {
             }
         }
 
-        playerNode.volume = Float((volume * Double(globalVolume)).clamped(to: 0...1))
         playerNode.play()
 
         return ["voiceId": voiceId]
@@ -214,6 +236,10 @@ class JustAudioEnginePlayer: NSObject {
         guard let voice = voices.removeValue(forKey: voiceId) else { return }
         voice.playerNode.stop()
         detachVoice(voice)
+    }
+
+    func stopMany(ids: [String]) {
+        for id in ids { stop(voiceId: id) }
     }
 
     func pause(voiceId: String) {
@@ -226,9 +252,36 @@ class JustAudioEnginePlayer: NSObject {
 
     func setVolume(voiceId: String, volume: Double) {
         guard var voice = voices[voiceId] else { return }
-        voice.volume = Float(volume)
+        voice.volume = Float(volume.clamped(to: 0...1))
         voices[voiceId] = voice
-        voice.playerNode.volume = Float((volume * Double(globalVolume)).clamped(to: 0...1))
+        voice.panNode.outputVolume = voice.volume
+    }
+
+    func setVolumes(ids: [String], values: [Double]) {
+        for (i, id) in ids.enumerated() where i < values.count {
+            setVolume(voiceId: id, volume: values[i])
+        }
+    }
+
+    /// Places voices, a frame's worth at once: [values] holds gain, pan,
+    /// pitch and low-pass cutoff for each of [ids], in order. Voices that
+    /// have gone are skipped.
+    func setVoiceMixes(ids: [String], values: [Double]) {
+        for (i, id) in ids.enumerated() {
+            let at = i * 4
+            guard at + 3 < values.count else { break }
+            guard var voice = voices[id] else { continue }
+            // The mix sets the volume from now on: a fade running stops.
+            voice.fadeGeneration += 1
+            voice.volume = Float(values[at].clamped(to: 0...1))
+            voices[id] = voice
+            voice.panNode.outputVolume = voice.volume
+            voice.panNode.pan          = Float(values[at + 1]).clamped(to: -1...1)
+            voice.pitchNode.pitch      = cents(forPitch: values[at + 2])
+            if let lowPass = voice.lowPassNode {
+                setLowPass(lowPass, cutoff: values[at + 3], sampleRate: voice.buffer.format.sampleRate)
+            }
+        }
     }
 
     func setLoop(voiceId: String, loop: Bool) {
@@ -261,14 +314,15 @@ class JustAudioEnginePlayer: NSObject {
         voices[voiceId]?.panNode.pan = Float(pan).clamped(to: -1...1)
     }
 
+    // Pitch and speed are the time-pitch unit's two separate controls:
+    // setting one leaves the other be.
+
     func setPitch(voiceId: String, pitch: Double) {
-        // AVAudioUnitTimePitch.pitch is in cents. 0 = original.
-        let cents = Float((pitch - 1.0) * 1200)
-        voices[voiceId]?.pitchNode.pitch = cents
+        voices[voiceId]?.pitchNode.pitch = cents(forPitch: pitch)
     }
 
     func setSpeed(voiceId: String, speed: Double) {
-        voices[voiceId]?.pitchNode.rate = Float(speed).clamped(to: 0.25...4.0)
+        voices[voiceId]?.pitchNode.rate = rate(forSpeed: speed)
     }
 
     func isVoiceActive(voiceId: String) -> Bool {
@@ -307,33 +361,7 @@ class JustAudioEnginePlayer: NSObject {
 
     func setGlobalVolume(volume: Double) {
         globalVolume = Float(volume.clamped(to: 0...1))
-        for (_, voice) in voices {
-            let v = Float((Double(voice.volume) * Double(globalVolume)).clamped(to: 0...1))
-            voice.playerNode.volume = v
-        }
-    }
-
-    // MARK: 3D audio
-
-    func set3DPosition(voiceId: String, x: Double, y: Double, z: Double) {
-        guard let voice = voices[voiceId],
-              let env = environmentNode else { return }
-
-        // Re-route through environment node for HRTF.
-        let format = voice.playerNode.outputFormat(forBus: 0)
-        engine.connect(voice.panNode, to: env, format: format)
-        voice.playerNode.position = AVAudio3DPoint(x: Float(x), y: Float(y), z: Float(z))
-    }
-
-    func setListener3D(px: Double, py: Double, pz: Double,
-                       fx: Double, fy: Double, fz: Double,
-                       ux: Double, uy: Double, uz: Double) {
-        environmentNode?.listenerPosition  = AVAudio3DPoint(x: Float(px), y: Float(py), z: Float(pz))
-        environmentNode?.listenerAngularOrientation = AVAudio3DAngularOrientation(
-            yaw: Float(atan2(fx, fz) * 180 / Double.pi),
-            pitch: Float(asin(fy) * 180 / Double.pi),
-            roll: 0
-        )
+        engine.mainMixerNode.outputVolume = globalVolume
     }
 
     // MARK: DSP effects
@@ -388,24 +416,27 @@ class JustAudioEnginePlayer: NSObject {
 
         engine.attach(node)
 
-        // Rewire: panNode → effectNode → mainMixer
-        let format = voice.panNode.outputFormat(forBus: 0)
-        engine.disconnectNodeOutput(voice.panNode)
-        engine.connect(voice.panNode,  to: node,                   format: format)
-        engine.connect(node,           to: engine.mainMixerNode,   format: nil)
+        // Rewire: [pitchNode or lowPassNode] → effectNode → panNode. panNode
+        // keeps its own link to the main mixer — and with it the voice's
+        // pan, volume and (spatial) mono fold; a spatial voice's low-pass
+        // stays ahead of the effect.
+        let pre = voice.preEffects
+        engine.disconnectNodeOutput(pre)
+        engine.connect(pre,  to: node,          format: voice.buffer.format)
+        engine.connect(node, to: voice.panNode, format: voice.buffer.format)
 
         voice.effectNodes = [node]
         voices[voiceId] = voice
     }
 
     func clearEffects(voiceId: String) {
-        guard var voice = voices[voiceId] else { return }
+        guard var voice = voices[voiceId], !voice.effectNodes.isEmpty else { return }
         for node in voice.effectNodes {
             engine.disconnectNodeOutput(node)
             engine.detach(node)
         }
-        // Reattach panNode → mainMixer
-        engine.connect(voice.panNode, to: engine.mainMixerNode, format: nil)
+        // Reconnect [pitchNode or lowPassNode] → panNode
+        engine.connect(voice.preEffects, to: voice.panNode, format: voice.buffer.format)
         voice.effectNodes = []
         voices[voiceId] = voice
     }
@@ -430,7 +461,36 @@ class JustAudioEnginePlayer: NSObject {
         engine.detach(voice.playerNode)
         engine.detach(voice.pitchNode)
         engine.detach(voice.panNode)
+        if let lowPass = voice.lowPassNode { engine.detach(lowPass) }
         for node in voice.effectNodes { engine.detach(node) }
+    }
+
+    /// A pitch ratio (1 = as recorded, 2 = an octave up) in the time-pitch
+    /// unit's cents, within its range.
+    private func cents(forPitch ratio: Double) -> Float {
+        guard ratio > 0, ratio.isFinite else { return 0 }
+        return Float(1200 * log2(ratio)).clamped(to: -2400...2400)
+    }
+
+    /// A speed (1 = as recorded) as the time-pitch unit's rate.
+    private func rate(forSpeed speed: Double) -> Float {
+        return Float(speed).clamped(to: 0.25...4.0)
+    }
+
+    /// The format a voice reaches the main mixer in: its own, or mono for a
+    /// spatial voice, so the main mixer pans it as a point.
+    private func mixFormat(of format: AVAudioFormat, spatial: Bool) -> AVAudioFormat {
+        guard spatial, format.channelCount != 1 else { return format }
+        return AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1) ?? format
+    }
+
+    /// Sets a spatial voice's low-pass to [cutoff] Hz; 0, or past what the
+    /// sound can hold (20 kHz, or half its sample rate), leaves it open.
+    private func setLowPass(_ eq: AVAudioUnitEQ, cutoff: Double, sampleRate: Double) {
+        let band = eq.bands[0]
+        let open = cutoff <= 0 || cutoff >= min(20000, sampleRate / 2)
+        if !open { band.frequency = Float(max(cutoff, 20)) }
+        band.bypass = open
     }
 }
 

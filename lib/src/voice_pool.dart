@@ -30,9 +30,13 @@ class VoicePool {
   StreamSubscription<String>? _endedSub;
   final MemoryScope _scope = MemoryScope(debugLabel: 'audio-voice-pool');
 
-  VoicePool({required this._backend, this.maxVoices = 64}) {
+  VoicePool({required this._backend, this.maxVoices = 64, this.onEvicted}) {
     _profiler.trackPool('audio.voiceBuffers', _voiceIdBufferPool);
   }
+
+  /// Told each voice the pool stops to make room — a stopped voice sends no
+  /// ended event, so its owner hears of it only here.
+  final void Function(String voiceId)? onEvicted;
 
   /// Call once after [backend.initialize()] to start listening to ended events.
   void attach() {
@@ -80,8 +84,9 @@ class VoicePool {
       }
     }
     if (victim.isNotEmpty) {
-      await _backend.stopVoice(victim);
       _voices.remove(victim);
+      onEvicted?.call(victim);
+      await _backend.stopVoice(victim);
     }
   }
 

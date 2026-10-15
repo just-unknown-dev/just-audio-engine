@@ -1,7 +1,7 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:just_audio_engine/src/audio_3d.dart';
 import 'package:just_audio_engine/src/audio_effect.dart';
 import 'package:just_audio_engine/src/backend/audio_backend.dart';
 import 'package:just_audio_engine/src/voice_pool.dart';
@@ -79,6 +79,8 @@ class _FakeAudioBackend implements AudioBackend {
     double pitch = 1.0,
     double speed = 1.0,
     String busName = 'sfx',
+    bool spatial = false,
+    double lowPass = 0,
   }) async => 'voice';
 
   @override
@@ -97,13 +99,7 @@ class _FakeAudioBackend implements AudioBackend {
   Future<void> setGlobalVolume(double volume) async {}
 
   @override
-  Future<void> setListener3D(Audio3DListener listener) async {}
-
-  @override
-  Future<void> setVoice3DPosition(
-    String voiceId,
-    Audio3DPosition position,
-  ) async {}
+  Future<void> setVoiceMixes(List<String> voiceIds, Float64List mixes) async {}
 
   @override
   Future<void> setVoiceEffect(String voiceId, AudioEffect effect) async {}

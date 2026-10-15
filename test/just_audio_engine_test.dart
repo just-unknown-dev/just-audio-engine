@@ -1,8 +1,8 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:just_audio_engine/src/audio_3d.dart';
 import 'package:just_audio_engine/src/audio_bus.dart';
 import 'package:just_audio_engine/src/audio_effect.dart';
 import 'package:just_audio_engine/src/audio_engine.dart';
@@ -19,8 +19,16 @@ class MockAudioBackend implements AudioBackend {
   final List<String> stoppedVoices = [];
   final Map<String, double> voiceVolumes = {};
   final List<String> cancelledFades = [];
+  final List<double> globalVolumes = [];
   String? lastBusName;
   bool initialized = false;
+
+  /// What the last [playVoice] was asked.
+  ({double volume, double pan, double pitch, bool spatial, double lowPass})?
+  lastPlay;
+
+  /// Every [setVoiceMixes] batch, in order.
+  final List<({List<String> ids, Float64List values})> mixes = [];
 
   final StreamController<String> _endedCtrl =
       StreamController<String>.broadcast();
@@ -55,8 +63,17 @@ class MockAudioBackend implements AudioBackend {
     double pitch = 1.0,
     double speed = 1.0,
     String busName = 'sfx',
+    bool spatial = false,
+    double lowPass = 0,
   }) async {
     lastBusName = busName;
+    lastPlay = (
+      volume: volume,
+      pan: pan,
+      pitch: pitch,
+      spatial: spatial,
+      lowPass: lowPass,
+    );
     return 'v_${++_voiceCounter}';
   }
 
@@ -113,19 +130,14 @@ class MockAudioBackend implements AudioBackend {
       voiceVolumes.addAll(volumes);
 
   @override
-  Future<void> setGlobalVolume(double volume) async {}
+  Future<void> setVoiceMixes(List<String> voiceIds, Float64List mixes) async =>
+      this.mixes.add((ids: List.of(voiceIds), values: mixes));
+
+  @override
+  Future<void> setGlobalVolume(double volume) async => globalVolumes.add(volume);
 
   @override
   Future<void> setBusVolume(String name, double volume) async {}
-
-  @override
-  Future<void> setVoice3DPosition(
-    String voiceId,
-    Audio3DPosition position,
-  ) async {}
-
-  @override
-  Future<void> setListener3D(Audio3DListener listener) async {}
 
   @override
   Future<void> setVoiceEffect(String voiceId, AudioEffect effect) async {}
@@ -305,10 +317,34 @@ void main() {
     });
 
     test('mute/unmute toggles global volume', () async {
+      engine.setMasterVolume(0.6);
       engine.mute();
       expect(engine.isMuted, isTrue);
       engine.unmute();
       expect(engine.isMuted, isFalse);
+      expect(backend.globalVolumes, [0.6, 0.0, 0.6]);
+    });
+
+    test('the master volume is left to the backend, applied once', () async {
+      engine.setMasterVolume(0.5);
+      engine.setChannelVolume(AudioChannel.sfx, 0.8);
+      await engine.playSfx('assets/a.wav', volume: 0.5);
+      // The voice carries its own and its channel's volume — not master's.
+      expect(backend.lastPlay!.volume, closeTo(0.4, 1e-9));
+      expect(backend.globalVolumes.last, 0.5);
+    });
+
+    test('a sound plays on the channel it is given', () async {
+      engine.setChannelVolume(AudioChannel.ambient, 0.5);
+      await engine.playSfx('assets/wind.wav', channel: AudioChannel.ambient);
+      expect(backend.lastBusName, 'ambient');
+      expect(backend.lastPlay!.volume, closeTo(0.5, 1e-9));
+    });
+
+    test('a sound played while muted is heard after unmute', () async {
+      engine.mute();
+      await engine.playSfx('assets/a.wav', volume: 0.7);
+      expect(backend.lastPlay!.volume, closeTo(0.7, 1e-9));
     });
 
     test('setChannelVolume marks volume dirty and flushes on update', () async {
@@ -335,16 +371,37 @@ void main() {
       expect(backend._sourceCounter, countBefore); // no new load
     });
 
-    test('update prunes ended clips and unregisters pool', () async {
-      // Override isVoiceActive so the clip appears stopped on next update.
+    test('a clip that played to its end is forgotten', () async {
       final id = await engine.playSfx('assets/a.wav');
       expect(id, isNotNull);
-      // Simulate natural end via voiceEnded stream.
-      final clip = engine.debugActiveClips[id!];
-      if (clip?.activeVoiceId != null) {
-        backend.emitVoiceEnded(clip!.activeVoiceId!);
-      }
+      final clip = engine.debugActiveClips[id!]!;
+      expect(engine.isSfxPlaying(id), isTrue);
+      // The natural end, as the backend reports it.
+      backend.emitVoiceEnded(clip.activeVoiceId!);
       await Future.microtask(() {});
+      expect(engine.isSfxPlaying(id), isFalse);
+      expect(clip.isPlaying, isFalse);
+      expect(engine.voicePool.isTracked('v_1'), isFalse);
+    });
+
+    test('a paused clip is not pruned', () async {
+      final id = await engine.playSfx('assets/a.wav');
+      await engine.pauseSfx(id!);
+      engine.update();
+      expect(engine.isSfxPlaying(id), isTrue);
+    });
+
+    test('a clip whose voice is evicted is forgotten', () async {
+      final small = AudioEngine.withBackend(MockAudioBackend());
+      await small.initialize();
+      final ids = <String>[];
+      for (var i = 0; i < 65; i++) {
+        ids.add((await small.playSfx('assets/a.wav'))!);
+      }
+      // The pool holds 64: the first went to make room.
+      expect(small.isSfxPlaying(ids.first), isFalse);
+      expect(small.isSfxPlaying(ids.last), isTrue);
+      await small.dispose();
     });
   });
 }

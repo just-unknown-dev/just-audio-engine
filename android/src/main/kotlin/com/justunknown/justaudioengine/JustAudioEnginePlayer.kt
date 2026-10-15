@@ -3,17 +3,24 @@ package com.justunknown.justaudioengine
 import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.media.AudioAttributes
-import android.media.AudioManager
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaPlayer
+import android.media.PlaybackParams
 import android.media.SoundPool
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.EnvironmentalReverb
 import android.media.audiofx.Equalizer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.EventChannel
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * High-performance Android audio player.
@@ -21,8 +28,76 @@ import java.util.concurrent.atomic.AtomicInteger
  * - SFX (short clips ≤ 1 MB) use SoundPool for hardware-accelerated low-latency playback.
  * - Music / streaming (large files) use MediaPlayer for client-side decoding.
  * - DSP effects applied via android.media.audiofx APIs.
+ * - 3-D audio is worked out in Dart: a spatial voice gets its gain, pan and
+ *   pitch from setVoiceMixes. Neither SoundPool nor MediaPlayer has a
+ *   per-voice filter, so the low-pass cutoff is not applied here.
  */
 class JustAudioEnginePlayer(private val context: Context) {
+
+    /**
+     * One playing voice. It keeps everything asked of it, so every change
+     * works the output out again from all of it: a volume change keeps the
+     * pan, a fade keeps both, and the global volume is never baked in.
+     */
+    private class Voice(
+        val id: String,
+        /** Channels of the source: 1 = mono, 2 = stereo. */
+        val channels: Int,
+        /** Placed by setVoiceMixes: pans as a point, by the mono law. */
+        val spatial: Boolean,
+        var volume: Float,
+        var pan: Float,
+        var pitch: Float,
+        var speed: Float
+    ) {
+        /** SoundPool stream ID; 0 for a streamed voice. */
+        var streamId = 0
+
+        /** The MediaPlayer of a streamed voice; null for a sound effect. */
+        var player: MediaPlayer? = null
+
+        /** The rate it plays at now, so an unchanged one is not sent again. */
+        var appliedRate = 1f
+
+        /** Paused by pause(), until resume(). */
+        var paused = false
+
+        /**
+         * A one-shot sound effect's sound left to play, in ms at rate 1 —
+         * SoundPool never says when a stream ends, so this clock does. Below
+         * 0 when there is no end to wait for: looping, streamed, or a source
+         * whose duration could not be read.
+         */
+        var soundLeftMs = -1.0
+
+        /** When the end clock last started, and the rate it runs at since. */
+        var clockStartNs = 0L
+        var clockRate = 1f
+
+        /** The pending end of a one-shot sound effect, if its clock runs. */
+        var endCheck: Runnable? = null
+
+        /** Resist eviction. */
+        var isProtected = false
+
+        /** Bumped by each fade, by cancelFade and by setVoiceMixes: an older fade stops. */
+        var fadeGeneration = 0
+
+        /** Effects on a streamed voice — held, or the GC releases them under it. */
+        var effects: List<AudioEffect> = emptyList()
+
+        /** Output gains: volume × global volume × pan law. */
+        var left = 0f
+        var right = 0f
+    }
+
+    /** What a source is, read when it loads. */
+    private class SourceInfo(
+        /** 1 = mono, 2 = stereo — for the pan law. */
+        val channels: Int,
+        /** Its length at rate 1, in ms; 0 when it could not be read. */
+        val durationMs: Double
+    )
 
     // ── SoundPool (SFX) ───────────────────────────────────────────────────────
 
@@ -30,18 +105,6 @@ class JustAudioEnginePlayer(private val context: Context) {
 
     /** sourceId → SoundPool sound ID */
     private val spSounds = ConcurrentHashMap<String, Int>()
-
-    /** voiceId → SoundPool stream ID */
-    private val spStreams = ConcurrentHashMap<String, Int>()
-
-    /** voiceId → effective volume (for recalculation after global volume changes) */
-    private val voiceVolumes = ConcurrentHashMap<String, Float>()
-
-    /** voiceId → protected flag (resist eviction) */
-    private val voiceProtected = ConcurrentHashMap<String, Boolean>()
-
-    /** voiceId → bumped by each fade and by cancelFade: an older fade stops. */
-    private val fadeGenerations = ConcurrentHashMap<String, Int>()
 
     /** SoundPool sample ID → what a load waiting on it answers (loaded or not). */
     private val pendingLoads = ConcurrentHashMap<Int, (Boolean) -> Unit>()
@@ -51,15 +114,19 @@ class JustAudioEnginePlayer(private val context: Context) {
     /** sourceId → asset path for streaming sources */
     private val streamPaths = ConcurrentHashMap<String, String>()
 
-    /** voiceId → MediaPlayer instance */
-    private val mediaPlayers = ConcurrentHashMap<String, MediaPlayer>()
+    // ── Sources and voices ────────────────────────────────────────────────────
+
+    /** sourceId → its channel count and duration */
+    private val sourceInfo = ConcurrentHashMap<String, SourceInfo>()
+
+    /** voiceId → the voice, SoundPool or MediaPlayer */
+    private val voices = ConcurrentHashMap<String, Voice>()
 
     // ── Global state ──────────────────────────────────────────────────────────
 
     private var globalVolume = 1.0f
     private val sourceCounter = AtomicInteger(0)
     private val voiceCounter = AtomicInteger(0)
-    private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ── Event stream (voice ended) ────────────────────────────────────────────
@@ -86,7 +153,7 @@ class JustAudioEnginePlayer(private val context: Context) {
     fun initialize(): Boolean {
         // A hot restart initializes again without having disposed. Start
         // clean, or the last session's sounds play on in a pool no one holds.
-        if (soundPool != null || mediaPlayers.isNotEmpty()) dispose()
+        if (soundPool != null || voices.isNotEmpty()) dispose()
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
@@ -111,19 +178,18 @@ class JustAudioEnginePlayer(private val context: Context) {
         val waiting = pendingLoads.values.toList()
         pendingLoads.clear()
         for (answer in waiting) answer(false)
+        for (v in voices.values) {
+            v.endCheck?.let { mainHandler.removeCallbacks(it) }
+            v.player?.let { try { it.stop(); it.release() } catch (_: Exception) {} }
+            releaseEffects(v)
+        }
+        // Every fade still stepping finds its voice gone, and stops.
+        voices.clear()
         soundPool?.release()
         soundPool = null
-        for ((_, mp) in mediaPlayers) {
-            try { mp.stop(); mp.release() } catch (_: Exception) {}
-        }
-        mediaPlayers.clear()
         spSounds.clear()
-        spStreams.clear()
         streamPaths.clear()
-        voiceVolumes.clear()
-        voiceProtected.clear()
-        // Every fade still stepping finds its number gone, and stops.
-        fadeGenerations.clear()
+        sourceInfo.clear()
     }
 
     // ── Source management ─────────────────────────────────────────────────────
@@ -137,7 +203,13 @@ class JustAudioEnginePlayer(private val context: Context) {
         val sourceId = "src_${sourceCounter.incrementAndGet()}"
 
         if (stream) {
-            // Streaming: just store the path — MediaPlayer opens it on play.
+            // Streaming: just store the path — MediaPlayer opens it on play —
+            // and its channel count.
+            sourceInfo[sourceId] = try {
+                context.assets.openFd("flutter_assets/$path").use { probe(it) }
+            } catch (_: Exception) {
+                UNREAD_SOURCE
+            }
             streamPaths[sourceId] = path
             done(mapOf("sourceId" to sourceId))
             return
@@ -147,15 +219,22 @@ class JustAudioEnginePlayer(private val context: Context) {
         try {
             // Flutter assets are stored at flutter_assets/<assetKey> inside the APK.
             val afd: AssetFileDescriptor = context.assets.openFd("flutter_assets/$path")
-            val soundId = sp.load(afd, 1)
-            afd.close()
+            val soundId = afd.use {
+                // Read before SoundPool starts decoding the same file.
+                sourceInfo[sourceId] = probe(it)
+                sp.load(it, 1)
+            }
             spSounds[sourceId] = soundId
             // The listener runs on this (the main) thread, so not before this.
             pendingLoads[soundId] = { loaded ->
-                if (!loaded) spSounds.remove(sourceId)
+                if (!loaded) {
+                    spSounds.remove(sourceId)
+                    sourceInfo.remove(sourceId)
+                }
                 done(mapOf("sourceId" to if (loaded) sourceId else null))
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
+            sourceInfo.remove(sourceId)
             done(mapOf("sourceId" to null))
         }
     }
@@ -163,6 +242,135 @@ class JustAudioEnginePlayer(private val context: Context) {
     fun disposeSource(sourceId: String) {
         spSounds.remove(sourceId)?.let { soundPool?.unload(it) }
         streamPaths.remove(sourceId)
+        sourceInfo.remove(sourceId)
+    }
+
+    /**
+     * The channel count (1 = mono) and duration of the audio in [afd] —
+     * stereo of no known length when they cannot be read.
+     */
+    private fun probe(afd: AssetFileDescriptor): SourceInfo {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            for (track in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(track)
+                if (format.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") != true) continue
+                val channels =
+                    if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    } else 2
+                // KEY_DURATION is in microseconds.
+                val durationMs =
+                    if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                        (format.getLong(MediaFormat.KEY_DURATION) / 1000.0).coerceAtLeast(0.0)
+                    } else 0.0
+                return SourceInfo(channels, durationMs)
+            }
+        } catch (_: Exception) {
+            // Not a file the extractor reads.
+        } finally {
+            extractor.release()
+        }
+        return UNREAD_SOURCE
+    }
+
+    // ── Mix (volume, pan, rate) ───────────────────────────────────────────────
+
+    /**
+     * Works out [v]'s output gains. Volume and global volume are applied
+     * here, once, over the pan law, which is channel routing only:
+     * - a mono source, or a spatial voice — equal power:
+     *   θ = (pan + 1)·π/4, L = cos θ, R = sin θ (0.7071 each at the centre);
+     * - a stereo source, not spatial — balance: both channels pass at the
+     *   centre, and the far one fades out as the pan moves away from it.
+     * SoundPool and MediaPlayer cannot fold a stereo file to mono, so a
+     * spatial voice on one gets the equal-power gains on its two channels as
+     * they are: mono files are the ones to use for 3-D sound on Android.
+     */
+    private fun computeGains(v: Voice) {
+        val gain = (v.volume * globalVolume).coerceIn(0f, 1f)
+        val pan = v.pan.coerceIn(-1f, 1f)
+        if (v.channels == 1 || v.spatial) {
+            val theta = (pan + 1f) * (PI.toFloat() / 4f)
+            // cos(π/2) in floats is a hair below 0: no negative gains.
+            v.left = (gain * cos(theta)).coerceIn(0f, 1f)
+            v.right = (gain * sin(theta)).coerceIn(0f, 1f)
+        } else {
+            v.left = gain * min(1f, 1f - pan)
+            v.right = gain * min(1f, 1f + pan)
+        }
+    }
+
+    /** Hands [v]'s volume, pan and the global volume to what plays it. */
+    private fun applyMix(v: Voice) {
+        computeGains(v)
+        if (v.streamId != 0) soundPool?.setVolume(v.streamId, v.left, v.right)
+        v.player?.let {
+            try { it.setVolume(v.left, v.right) } catch (_: IllegalStateException) {}
+        }
+    }
+
+    /** Plays [v] at pitch × speed, as a resampling (varispeed) plays it. */
+    private fun applyRate(v: Voice) {
+        val rate = v.pitch * v.speed
+        if (v.streamId != 0) {
+            val r = rate.coerceIn(SOUND_POOL_MIN_RATE, SOUND_POOL_MAX_RATE)
+            if (r != v.appliedRate) {
+                soundPool?.setRate(v.streamId, r)
+                v.appliedRate = r
+                // What is left of a one-shot plays out at the new rate.
+                if (v.endCheck != null) startEndClock(v)
+            }
+        }
+        val mp = v.player ?: return
+        // PlaybackParams is API 23: below it, a stream plays at its own rate.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val r = rate.coerceIn(STREAM_MIN_RATE, STREAM_MAX_RATE)
+        if (r == v.appliedRate) return
+        try {
+            // Setting the params of a paused player starts it on some API
+            // levels: a paused voice takes its rate when it resumes.
+            if (!mp.isPlaying) return
+            // Speed and pitch both at the rate: AudioTrack then resamples,
+            // with no time stretch — pitch and tempo move together.
+            mp.playbackParams = PlaybackParams().setSpeed(r).setPitch(r)
+            v.appliedRate = r
+        } catch (_: Exception) {
+            // A player in its error state, or a rate this device refuses.
+        }
+    }
+
+    // ── End of a one-shot sound effect ────────────────────────────────────────
+
+    /**
+     * Starts (or starts again) the clock on a one-shot sound effect's end:
+     * what it has left, at the rate it plays at now, plus a margin for
+     * SoundPool's start. When that runs out, the voice ends as a streamed
+     * one does — it is removed, and voiceEnded is sent.
+     */
+    private fun startEndClock(v: Voice) {
+        holdEndClock(v)
+        if (v.soundLeftMs < 0 || v.paused) return
+        v.clockStartNs = System.nanoTime()
+        v.clockRate = v.appliedRate
+        val check = Runnable {
+            if (voices[v.id] === v) {
+                stop(v.id)
+                emitVoiceEnded(v.id)
+            }
+        }
+        v.endCheck = check
+        mainHandler.postDelayed(check, (v.soundLeftMs / v.clockRate).toLong() + END_MARGIN_MS)
+    }
+
+    /** Stops the clock on [v]'s end, keeping what it has left to play. */
+    private fun holdEndClock(v: Voice) {
+        val check = v.endCheck ?: return
+        mainHandler.removeCallbacks(check)
+        v.endCheck = null
+        val playedMs = (System.nanoTime() - v.clockStartNs) / 1e6 * v.clockRate
+        v.soundLeftMs = (v.soundLeftMs - playedMs).coerceAtLeast(0.0)
     }
 
     // ── Voice control ─────────────────────────────────────────────────────────
@@ -173,194 +381,247 @@ class JustAudioEnginePlayer(private val context: Context) {
         loop: Boolean,
         pan: Double,
         pitch: Double,
-        speed: Double
+        speed: Double,
+        spatial: Boolean
     ): Map<String, Any?> {
         val voiceId = "v_${voiceCounter.incrementAndGet()}"
-        val vol = (volume * globalVolume).coerceIn(0.0, 1.0).toFloat()
+        val info = sourceInfo[sourceId] ?: UNREAD_SOURCE
+        val v = Voice(
+            id = voiceId,
+            channels = info.channels,
+            spatial = spatial,
+            volume = volume.toFloat().coerceIn(0f, 1f),
+            pan = pan.toFloat().coerceIn(-1f, 1f),
+            pitch = pitch.toFloat(),
+            speed = speed.toFloat()
+        )
+        computeGains(v)
 
-        return when {
-            spSounds.containsKey(sourceId) -> {
-                val sp = soundPool ?: return mapOf("voiceId" to null)
-                val soundId = spSounds[sourceId]!!
-                val leftVol = vol * (1f - ((pan.toFloat() + 1f) / 2f)).coerceIn(0f, 1f)
-                val rightVol = vol * ((pan.toFloat() + 1f) / 2f).coerceIn(0f, 1f)
-                val priority = 1
-                val loopCount = if (loop) -1 else 0
-                val playbackRate = (speed.toFloat() * pitch.toFloat()).coerceIn(0.5f, 2.0f)
+        spSounds[sourceId]?.let { soundId -> return playSound(v, soundId, loop, info.durationMs) }
+        val path = streamPaths[sourceId] ?: return mapOf("voiceId" to null)
+        return playStream(voiceId, v, path, loop)
+    }
 
-                val streamId = sp.play(soundId, leftVol, rightVol, priority, loopCount, playbackRate)
-                if (streamId == 0) return mapOf("voiceId" to null)
+    private fun playSound(v: Voice, soundId: Int, loop: Boolean, durationMs: Double): Map<String, Any?> {
+        val sp = soundPool ?: return mapOf("voiceId" to null)
+        val priority = 1
+        val loopCount = if (loop) -1 else 0
+        val playbackRate = (v.pitch * v.speed).coerceIn(SOUND_POOL_MIN_RATE, SOUND_POOL_MAX_RATE)
 
-                spStreams[voiceId] = streamId
-                voiceVolumes[voiceId] = vol
-                mapOf("voiceId" to voiceId)
+        val streamId = sp.play(soundId, v.left, v.right, priority, loopCount, playbackRate)
+        if (streamId == 0) return mapOf("voiceId" to null)
+
+        v.streamId = streamId
+        v.appliedRate = playbackRate
+        voices[v.id] = v
+        // A one-shot ends when its sound has played out. One of unknown
+        // length counts as playing until it is stopped.
+        if (!loop && durationMs > 0) {
+            v.soundLeftMs = durationMs
+            startEndClock(v)
+        }
+        return mapOf("voiceId" to v.id)
+    }
+
+    private fun playStream(voiceId: String, v: Voice, path: String, loop: Boolean): Map<String, Any?> {
+        val mp = MediaPlayer()
+        try {
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            // Flutter assets are stored at flutter_assets/<assetKey> inside the APK.
+            context.assets.openFd("flutter_assets/$path").use {
+                mp.setDataSource(it.fileDescriptor, it.startOffset, it.length)
             }
-
-            streamPaths.containsKey(sourceId) -> {
-                val path = streamPaths[sourceId]!!
-                try {
-                    // Flutter assets are stored at flutter_assets/<assetKey> inside the APK.
-                    val afd = context.assets.openFd("flutter_assets/$path")
-                    val mp = MediaPlayer().apply {
-                        setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                        afd.close()
-                        setVolume(vol, vol)
-                        isLooping = loop
-                        prepare()
-                        setOnCompletionListener { _ ->
-                            if (!isLooping) {
-                                mediaPlayers.remove(voiceId)
-                                emitVoiceEnded(voiceId)
-                            }
-                        }
-                        start()
-                    }
-                    mediaPlayers[voiceId] = mp
-                    voiceVolumes[voiceId] = vol
-                    mapOf("voiceId" to voiceId)
-                } catch (e: Exception) {
-                    mapOf("voiceId" to null)
+            mp.setVolume(v.left, v.right)
+            mp.isLooping = loop
+            mp.prepare()
+            mp.setOnCompletionListener { done ->
+                // Played out (a looping one never is): free it, and say so.
+                if (!done.isLooping && voices[voiceId]?.player === done) {
+                    stop(voiceId)
+                    emitVoiceEnded(voiceId)
                 }
             }
-
-            else -> mapOf("voiceId" to null)
+            v.player = mp
+            voices[voiceId] = v
+            mp.start()
+            applyRate(v)
+            return mapOf("voiceId" to voiceId)
+        } catch (_: Exception) {
+            voices.remove(voiceId)
+            mp.release()
+            return mapOf("voiceId" to null)
         }
     }
 
     fun stop(voiceId: String) {
-        spStreams.remove(voiceId)?.let { soundPool?.stop(it) }
-        mediaPlayers.remove(voiceId)?.let {
+        val v = voices.remove(voiceId) ?: return
+        v.endCheck?.let { mainHandler.removeCallbacks(it) }
+        v.endCheck = null
+        if (v.streamId != 0) soundPool?.stop(v.streamId)
+        v.player?.let {
             try { it.stop(); it.release() } catch (_: Exception) {}
         }
-        voiceVolumes.remove(voiceId)
+        releaseEffects(v)
+    }
+
+    fun stopMany(voiceIds: List<String>) {
+        for (voiceId in voiceIds) stop(voiceId)
     }
 
     fun pause(voiceId: String) {
-        spStreams[voiceId]?.let { soundPool?.pause(it) }
-        mediaPlayers[voiceId]?.let { if (it.isPlaying) it.pause() }
+        val v = voices[voiceId] ?: return
+        v.paused = true
+        // The end clock waits with it.
+        holdEndClock(v)
+        if (v.streamId != 0) soundPool?.pause(v.streamId)
+        v.player?.let { if (it.isPlaying) it.pause() }
     }
 
     fun resume(voiceId: String) {
-        spStreams[voiceId]?.let { soundPool?.resume(it) }
-        mediaPlayers[voiceId]?.let { if (!it.isPlaying) it.start() }
+        val v = voices[voiceId] ?: return
+        v.paused = false
+        if (v.streamId != 0) {
+            soundPool?.resume(v.streamId)
+            startEndClock(v)
+        }
+        v.player?.let {
+            if (!it.isPlaying) it.start()
+            // A rate set while it was paused waited for this.
+            applyRate(v)
+        }
     }
 
     fun setVolume(voiceId: String, volume: Double) {
-        val vol = (volume * globalVolume).coerceIn(0.0, 1.0).toFloat()
-        voiceVolumes[voiceId] = vol
-        spStreams[voiceId]?.let { soundPool?.setVolume(it, vol, vol) }
-        mediaPlayers[voiceId]?.setVolume(vol, vol)
+        val v = voices[voiceId] ?: return
+        v.volume = volume.toFloat().coerceIn(0f, 1f)
+        applyMix(v)
+    }
+
+    fun setVolumes(voiceIds: List<String>, volumes: DoubleArray) {
+        for (i in 0 until minOf(voiceIds.size, volumes.size)) setVolume(voiceIds[i], volumes[i])
     }
 
     fun setLoop(voiceId: String, loop: Boolean) {
-        spStreams[voiceId]?.let { soundPool?.setLoop(it, if (loop) -1 else 0) }
-        mediaPlayers[voiceId]?.isLooping = loop
+        val v = voices[voiceId] ?: return
+        if (v.streamId != 0) {
+            soundPool?.setLoop(v.streamId, if (loop) -1 else 0)
+            if (loop) {
+                // Looping now: there is no end to wait for.
+                holdEndClock(v)
+                v.soundLeftMs = -1.0
+            }
+            // A looping sound made one-shot again ends after the pass it is
+            // in, but where in its loop it is cannot be known here: it gets
+            // no end clock, and counts as playing until it is stopped.
+        }
+        v.player?.isLooping = loop
     }
 
     fun setPan(voiceId: String, pan: Double) {
-        val vol = voiceVolumes[voiceId] ?: return
-        val left  = vol * (1f - ((pan.toFloat() + 1f) / 2f)).coerceIn(0f, 1f)
-        val right = vol * ((pan.toFloat() + 1f) / 2f).coerceIn(0f, 1f)
-        spStreams[voiceId]?.let { soundPool?.setVolume(it, left, right) }
-        mediaPlayers[voiceId]?.setVolume(left, right)
+        val v = voices[voiceId] ?: return
+        v.pan = pan.toFloat().coerceIn(-1f, 1f)
+        applyMix(v)
     }
 
     fun setPitch(voiceId: String, pitch: Double) {
-        spStreams[voiceId]?.let { soundPool?.setRate(it, pitch.toFloat().coerceIn(0.5f, 2.0f)) }
-        // MediaPlayer pitch requires PlaybackParams (API 23+)
-        mediaPlayers[voiceId]?.let { mp ->
-            val params = mp.playbackParams
-            params.pitch = pitch.toFloat().coerceIn(0.5f, 2.0f)
-            mp.playbackParams = params
-        }
+        val v = voices[voiceId] ?: return
+        v.pitch = pitch.toFloat()
+        applyRate(v)
     }
 
     fun setSpeed(voiceId: String, speed: Double) {
-        spStreams[voiceId]?.let { soundPool?.setRate(it, speed.toFloat().coerceIn(0.5f, 2.0f)) }
-        mediaPlayers[voiceId]?.let { mp ->
-            val params = mp.playbackParams
-            params.speed = speed.toFloat().coerceIn(0.5f, 2.0f)
-            mp.playbackParams = params
+        val v = voices[voiceId] ?: return
+        v.speed = speed.toFloat()
+        applyRate(v)
+    }
+
+    /**
+     * One frame of mixes worked out in Dart: per voice, 4 values in
+     * [values] — gain, pan, pitch and low-pass cutoff. Voices no longer
+     * playing are skipped. There is no per-voice filter here, so the cutoff
+     * goes unused.
+     */
+    fun setVoiceMixes(voiceIds: List<String>, values: DoubleArray) {
+        for (i in 0 until minOf(voiceIds.size, values.size / 4)) {
+            val v = voices[voiceIds[i]] ?: continue
+            val at = i * 4
+            // The mix sets the volume now: a fade on this voice gives way.
+            v.fadeGeneration++
+            v.volume = values[at].toFloat().coerceIn(0f, 1f)
+            v.pan = values[at + 1].toFloat().coerceIn(-1f, 1f)
+            v.pitch = values[at + 2].toFloat()
+            applyMix(v)
+            applyRate(v)
         }
     }
 
-    fun isVoiceActive(voiceId: String): Boolean =
-        spStreams.containsKey(voiceId) || (mediaPlayers[voiceId]?.isPlaying == true)
+    fun isVoiceActive(voiceId: String): Boolean {
+        val v = voices[voiceId] ?: return false
+        // SoundPool cannot tell whether a stream still plays: a sound effect
+        // counts as active until its end clock runs out or it is stopped.
+        return v.player?.isPlaying ?: true
+    }
 
     fun setProtected(voiceId: String, protect: Boolean) {
-        voiceProtected[voiceId] = protect
+        voices[voiceId]?.isProtected = protect
     }
 
     fun fadeVolume(voiceId: String, target: Double, durationMs: Int) {
-        val steps = 50
-        val interval = (durationMs / steps).toLong().coerceAtLeast(16L)
-        val start = voiceVolumes[voiceId] ?: return
-        val delta = (target.toFloat() - start) / steps
+        val v = voices[voiceId] ?: return
+        val start = v.volume
+        val end = target.toFloat().coerceIn(0f, 1f)
+        // About a step a frame, at most 50; the last one lands at durationMs.
+        val steps = (durationMs / FADE_STEP_MS).coerceIn(1, 50)
+        val interval = durationMs.coerceAtLeast(0).toLong() / steps
         // A fade already running on this voice stops where it is.
-        val generation = fadeGenerations.merge(voiceId, 1) { a, b -> a + b }!!
-        executor.submit {
-            for (i in 1..steps) {
-                // Cancelled, or another fade took over.
-                if (fadeGenerations[voiceId] != generation) return@submit
-                val v = (start + delta * i).coerceIn(0f, 1f)
-                mainHandler.post {
-                    if (fadeGenerations[voiceId] == generation) setVolume(voiceId, v.toDouble())
-                }
-                Thread.sleep(interval)
+        val generation = ++v.fadeGeneration
+        // Steps on the main thread, where everything else changes a voice,
+        // so fades on several voices run side by side.
+        mainHandler.postDelayed(object : Runnable {
+            var step = 0
+            override fun run() {
+                // Stopped, cancelled, or another fade took over.
+                if (voices[voiceId] !== v || v.fadeGeneration != generation) return
+                step++
+                v.volume = start + (end - start) * step / steps
+                applyMix(v)
+                if (step < steps) mainHandler.postDelayed(this, interval)
             }
-        }
+        }, interval)
     }
 
     fun cancelFade(voiceId: String) {
-        fadeGenerations.merge(voiceId, 1) { a, b -> a + b }
+        voices[voiceId]?.let { it.fadeGeneration++ }
     }
 
     fun setGlobalVolume(volume: Double) {
         globalVolume = volume.toFloat().coerceIn(0f, 1f)
-        for ((voiceId, _) in voiceVolumes) {
-            val base = voiceVolumes[voiceId] ?: continue
-            val v = (base * globalVolume).coerceIn(0f, 1f)
-            spStreams[voiceId]?.let { soundPool?.setVolume(it, v, v) }
-            mediaPlayers[voiceId]?.setVolume(v, v)
-        }
-    }
-
-    // ── 3D audio (basic — Android doesn't have HRTF natively) ────────────────
-
-    fun set3DPosition(voiceId: String, x: Double, y: Double, z: Double) {
-        // Use left/right panning as a simple horizontal-plane approximation.
-        val pan = (x / 10.0).coerceIn(-1.0, 1.0)
-        setPan(voiceId, pan)
-    }
-
-    fun setListener3D(px: Double, py: Double, pz: Double, fx: Double, fy: Double, fz: Double) {
-        // Full HRTF not available via Android's Java API.
+        // Applied once, over each voice's own volume and pan, which stay.
+        for (v in voices.values) applyMix(v)
     }
 
     // ── DSP effects ───────────────────────────────────────────────────────────
 
-    private val voiceEffects = ConcurrentHashMap<String, List<Int>>()
-
     fun setEffect(voiceId: String, effectType: String, params: Map<String, Any>) {
         clearEffects(voiceId)
 
-        val mp = mediaPlayers[voiceId] ?: return
+        val v = voices[voiceId] ?: return
+        val mp = v.player ?: return
         val audioSessionId = mp.audioSessionId
 
-        val ids = mutableListOf<Int>()
+        val effects = mutableListOf<AudioEffect>()
         when (effectType) {
             "reverb" -> {
                 val reverb = EnvironmentalReverb(0, audioSessionId)
                 reverb.enabled = true
                 val roomSize = (params["roomSize"] as? Double ?: 0.5) * 1000
                 reverb.roomLevel = roomSize.toInt().toShort()
-                ids.add(reverb.id)
+                effects.add(reverb)
             }
             "lowpass", "highpass", "bandpass", "eq" -> {
                 val eq = Equalizer(0, audioSessionId)
@@ -376,13 +637,39 @@ class JustAudioEnginePlayer(private val context: Context) {
                         break
                     }
                 }
-                ids.add(eq.id)
+                effects.add(eq)
             }
         }
-        if (ids.isNotEmpty()) voiceEffects[voiceId] = ids
+        v.effects = effects
     }
 
     fun clearEffects(voiceId: String) {
-        voiceEffects.remove(voiceId)
+        voices[voiceId]?.let { releaseEffects(it) }
+    }
+
+    private fun releaseEffects(v: Voice) {
+        for (effect in v.effects) {
+            try { effect.release() } catch (_: Exception) {}
+        }
+        v.effects = emptyList()
+    }
+
+    private companion object {
+        /** SoundPool plays at 0.5..2.0 of the normal rate, no further. */
+        const val SOUND_POOL_MIN_RATE = 0.5f
+        const val SOUND_POOL_MAX_RATE = 2.0f
+
+        /** MediaPlayer speed and pitch, within AudioTrack's pitch range. */
+        const val STREAM_MIN_RATE = 0.25f
+        const val STREAM_MAX_RATE = 4.0f
+
+        /** About one fade step a frame. */
+        const val FADE_STEP_MS = 16
+
+        /** Past a one-shot's computed end, for SoundPool's start-up. */
+        const val END_MARGIN_MS = 30L
+
+        /** A source whose file could not be read: stereo, of no known length. */
+        val UNREAD_SOURCE = SourceInfo(2, 0.0)
     }
 }

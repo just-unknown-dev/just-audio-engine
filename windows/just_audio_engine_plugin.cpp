@@ -11,6 +11,7 @@
 #include <flutter/standard_method_codec.h>
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 
@@ -41,6 +42,20 @@ std::wstring ResolveAssetPath(const std::string& assetPath) {
     std::wstring rel(assetPath.begin(), assetPath.end());
     for (wchar_t& c : rel) { if (c == L'/') c = L'\\'; }
     return dir + L"\\data\\flutter_assets\\" + rel;
+}
+
+constexpr float kPi = 3.14159265358979f;
+
+// Room above a voice's own pitch and speed for doppler: every voice is
+// made able to play this much faster than its source.
+constexpr float kMaxFrequencyRatio = 4.0f;
+
+// The equal-power pan law: 0.7071 to each side at the centre, all of the
+// sound on one side at either end.
+void EqualPower(float pan, float& left, float& right) {
+    const float theta = (std::clamp(pan, -1.0f, 1.0f) + 1.0f) * kPi / 4.0f;
+    left  = std::cos(theta);
+    right = std::sin(theta);
 }
 
 }  // namespace
@@ -85,9 +100,12 @@ bool JustAudioEnginePlayer::Initialize() {
         return false;
     }
 
-    // Init X3DAudio (HRTF-like spatial) with current output device.
-    DWORD channelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-    X3DAudioInitialize(channelMask, X3DAUDIO_SPEED_OF_SOUND, x3dHandle_);
+    // Pans route into the device's front left and right, whatever its
+    // channel count. A new session starts at full global volume.
+    XAUDIO2_VOICE_DETAILS details{};
+    masterVoice_->GetVoiceDetails(&details);
+    masterChannels_ = details.InputChannels > 0 ? details.InputChannels : 2;
+    globalVolume_ = 1.0f;
 
     OutputDebugStringW(L"[JustAudio] Initialize OK\n");
     return true;
@@ -251,7 +269,8 @@ void JustAudioEnginePlayer::DisposeSource(const std::string& sourceId) {
 
 std::string JustAudioEnginePlayer::PlayVoice(
     const std::string& sourceId,
-    float volume, bool loop, float pan, float pitch, float speed)
+    float volume, bool loop, float pan, float pitch, float speed,
+    bool spatial, float lowPass)
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -266,8 +285,10 @@ std::string JustAudioEnginePlayer::PlayVoice(
     cb->onEnd = [this, capturedId]() { EmitVoiceEnded(capturedId); };
 
     IXAudio2SourceVoice* xvoice = nullptr;
+    // A spatial voice can be muffled: it needs XAudio2's per-voice filter.
     HRESULT hr = xaudio2_->CreateSourceVoice(
-        &xvoice, &src->format, 0, XAUDIO2_DEFAULT_FREQ_RATIO, cb.get());
+        &xvoice, &src->format, spatial ? XAUDIO2_VOICE_USEFILTER : 0,
+        kMaxFrequencyRatio, cb.get());
     if (FAILED(hr)) return "";
 
     XAUDIO2_BUFFER buf{};
@@ -277,30 +298,25 @@ std::string JustAudioEnginePlayer::PlayVoice(
     buf.LoopCount  = loop ? XAUDIO2_LOOP_INFINITE : 0;
 
     (void)xvoice->SubmitSourceBuffer(&buf);
-    (void)xvoice->SetVolume(volume * globalVolume_);
-
-    // Pan matrix: encodes ONLY channel routing (pan), never volume.
-    // Volume is already handled by SetVolume above.
-    // For pan=0: mono→L=1,R=1 / stereo→L=1,R=1 (passthrough).
-    const WORD srcCh      = src->format.nChannels;
-    const float leftGain  = 1.0f - std::max(0.0f,  pan);  // 1.0 at centre, 0.0 hard-right
-    const float rightGain = 1.0f + std::min(0.0f,  pan);  // 1.0 at centre, 0.0 hard-left
-    if (srcCh == 1) {
-        float matrix[2] = { leftGain, rightGain };
-        (void)xvoice->SetOutputMatrix(masterVoice_, 1, 2, matrix);
-    } else {
-        float matrix[4] = { leftGain, 0.0f, 0.0f, rightGain };
-        (void)xvoice->SetOutputMatrix(masterVoice_, 2, 2, matrix);
-    }
-
-    (void)xvoice->SetFrequencyRatio(speed * pitch);
-    (void)xvoice->Start();
 
     auto voice          = std::make_shared<AudioVoice>();
     voice->xvoice       = xvoice;
     voice->sourceId     = sourceId;
     voice->volume       = volume;
+    voice->pan          = pan;
+    voice->pitch        = pitch;
+    voice->speed        = speed;
+    voice->channels     = src->format.nChannels;
+    voice->sampleRate   = src->format.nSamplesPerSec;
+    voice->spatial      = spatial;
     voice->loop         = loop;
+
+    // The voice's own volume: the global one is the mastering voice's.
+    (void)xvoice->SetVolume(volume);
+    ApplyPan(*voice);
+    ApplyRate(*voice);
+    ApplyLowPass(*voice, lowPass);
+    (void)xvoice->Start();
 
     voices_[voiceId]    = voice;
     callbacks_[voiceId] = cb;
@@ -309,6 +325,10 @@ std::string JustAudioEnginePlayer::PlayVoice(
 
 void JustAudioEnginePlayer::StopVoice(const std::string& voiceId) {
     std::lock_guard<std::mutex> lock(mutex_);
+    StopVoiceLocked(voiceId);
+}
+
+void JustAudioEnginePlayer::StopVoiceLocked(const std::string& voiceId) {
     auto it = voices_.find(voiceId);
     if (it == voices_.end()) return;
     if (it->second->xvoice) {
@@ -337,7 +357,7 @@ void JustAudioEnginePlayer::SetVoiceVolume(const std::string& voiceId, float vol
     if (auto it = voices_.find(voiceId); it != voices_.end()) {
         it->second->volume = volume;
         if (it->second->xvoice)
-            (void)it->second->xvoice->SetVolume(volume * globalVolume_);
+            (void)it->second->xvoice->SetVolume(volume);
     }
 }
 
@@ -396,34 +416,26 @@ void JustAudioEnginePlayer::SetVoiceLoop(const std::string& voiceId, bool loop) 
 
 void JustAudioEnginePlayer::SetVoicePan(const std::string& voiceId, float pan) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto vit = voices_.find(voiceId);
-    if (vit == voices_.end() || !vit->second->xvoice) return;
-
-    auto sit = sources_.find(vit->second->sourceId);
-    if (sit == sources_.end()) return;
-    const WORD ch = sit->second->format.nChannels;
-
-    const float leftGain  = 1.0f - std::max(0.0f,  pan);
-    const float rightGain = 1.0f + std::min(0.0f,  pan);
-    if (ch == 1) {
-        float matrix[2] = { leftGain, rightGain };
-        (void)vit->second->xvoice->SetOutputMatrix(masterVoice_, 1, 2, matrix);
-    } else {
-        float matrix[4] = { leftGain, 0.0f, 0.0f, rightGain };
-        (void)vit->second->xvoice->SetOutputMatrix(masterVoice_, 2, 2, matrix);
+    if (auto it = voices_.find(voiceId); it != voices_.end()) {
+        it->second->pan = pan;
+        ApplyPan(*it->second);
     }
 }
 
 void JustAudioEnginePlayer::SetVoicePitch(const std::string& voiceId, float pitch) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end() && it->second->xvoice)
-        (void)it->second->xvoice->SetFrequencyRatio(pitch);
+    if (auto it = voices_.find(voiceId); it != voices_.end()) {
+        it->second->pitch = pitch;
+        ApplyRate(*it->second);
+    }
 }
 
 void JustAudioEnginePlayer::SetVoiceSpeed(const std::string& voiceId, float speed) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end() && it->second->xvoice)
-        (void)it->second->xvoice->SetFrequencyRatio(speed);
+    if (auto it = voices_.find(voiceId); it != voices_.end()) {
+        it->second->speed = speed;
+        ApplyRate(*it->second);
+    }
 }
 
 bool JustAudioEnginePlayer::IsVoiceActive(const std::string& voiceId) {
@@ -468,7 +480,7 @@ void JustAudioEnginePlayer::FadeVoiceVolume(
                 const float v = start + delta * i;
                 it->second->volume = v;
                 if (it->second->xvoice)
-                    (void)it->second->xvoice->SetVolume(v * globalVolume_);
+                    (void)it->second->xvoice->SetVolume(v);
             }
             Sleep(static_cast<DWORD>(sleepMs));
         }
@@ -487,45 +499,103 @@ void JustAudioEnginePlayer::SetGlobalVolume(float volume) {
     if (masterVoice_) (void)masterVoice_->SetVolume(globalVolume_);
 }
 
-void JustAudioEnginePlayer::SetVoice3DPosition(
-    const std::string& voiceId, float x, float y, float z)
+void JustAudioEnginePlayer::SetVoiceMixes(
+    const std::vector<std::string>& ids, const std::vector<double>& values)
 {
-    // X3DAudio DSP settings — apply via SetOutputMatrix using HRTF calculation.
     std::lock_guard<std::mutex> lock(mutex_);
-    auto vit = voices_.find(voiceId);
-    if (vit == voices_.end() || !vit->second->xvoice) return;
-
-    X3DAUDIO_EMITTER emitter{};
-    emitter.Position         = {x, y, z};
-    emitter.OrientFront      = {0, 0, 1};
-    emitter.OrientTop        = {0, 1, 0};
-    emitter.ChannelCount     = 1;
-    emitter.CurveDistanceScaler = 1.0f;
-    emitter.InnerRadius      = 0.0f;
-
-    X3DAUDIO_LISTENER listener{};
-    listener.Position   = {0, 0, 0};
-    listener.OrientFront = {0, 0, 1};
-    listener.OrientTop  = {0, 1, 0};
-
-    X3DAUDIO_DSP_SETTINGS dsp{};
-    float matrix[2] = {};
-    dsp.pMatrixCoefficients = matrix;
-    dsp.SrcChannelCount     = 1;
-    dsp.DstChannelCount     = 2;
-
-    X3DAudioCalculate(x3dHandle_, &listener, &emitter,
-                      X3DAUDIO_CALCULATE_MATRIX | X3DAUDIO_CALCULATE_DOPPLER,
-                      &dsp);
-
-    (void)vit->second->xvoice->SetOutputMatrix(masterVoice_, 1, 2, matrix);
-    (void)vit->second->xvoice->SetFrequencyRatio(dsp.DopplerFactor);
+    if (!xaudio2_) return;
+    // One operation set: every voice in the batch moves in the same audio
+    // frame, when it is committed.
+    if (++operationSet_ == XAUDIO2_COMMIT_NOW || operationSet_ == XAUDIO2_INVALID_OPSET)
+        operationSet_ = 1;
+    const UINT32 opSet = operationSet_;
+    bool any = false;
+    for (size_t i = 0; i < ids.size() && (i + 1) * 4 <= values.size(); ++i) {
+        auto it = voices_.find(ids[i]);
+        if (it == voices_.end() || !it->second->xvoice) continue;
+        AudioVoice& voice = *it->second;
+        const double* mix = &values[i * 4];
+        // A placed voice's gain is the mix's: a fade on it stops.
+        ++voice.fadeGeneration;
+        voice.volume = std::clamp(static_cast<float>(mix[0]), 0.0f, 1.0f);
+        voice.pan    = static_cast<float>(mix[1]);
+        voice.pitch  = static_cast<float>(mix[2]);
+        (void)voice.xvoice->SetVolume(voice.volume, opSet);
+        ApplyPan(voice, opSet);
+        ApplyRate(voice, opSet);
+        ApplyLowPass(voice, static_cast<float>(mix[3]), opSet);
+        any = true;
+    }
+    if (any) (void)xaudio2_->CommitChanges(opSet);
 }
 
-void JustAudioEnginePlayer::SetListener3D(
-    float px, float py, float pz,
-    float fx, float fy, float fz,
-    float ux, float uy, float uz) {}  // Applied per-voice on next SetVoice3DPosition call.
+void JustAudioEnginePlayer::SetVolumes(
+    const std::vector<std::string>& ids, const std::vector<double>& values)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < ids.size() && i < values.size(); ++i) {
+        auto it = voices_.find(ids[i]);
+        if (it == voices_.end()) continue;
+        it->second->volume = static_cast<float>(values[i]);
+        if (it->second->xvoice) (void)it->second->xvoice->SetVolume(it->second->volume);
+    }
+}
+
+void JustAudioEnginePlayer::StopVoices(const std::vector<std::string>& ids) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& id : ids) StopVoiceLocked(id);
+}
+
+void JustAudioEnginePlayer::ApplyPan(AudioVoice& voice, UINT32 operationSet) {
+    if (!voice.xvoice || !masterVoice_) return;
+    const UINT32 src = voice.channels;
+    const UINT32 dst = masterChannels_;
+    // A mono device, or a surround source left as it is: XAudio2's own mix.
+    if (src == 0 || dst < 2 || (src > 2 && !voice.spatial)) return;
+
+    // Levels from source channel s to device channel d sit at [s + src * d];
+    // only the front left (0) and right (1) speakers are fed.
+    std::vector<float> matrix(static_cast<size_t>(src) * dst, 0.0f);
+    if (src == 1 || voice.spatial) {
+        // A point, at equal power. A spatial voice with more channels folds
+        // them into it, each an equal share.
+        float left = 0.0f, right = 0.0f;
+        EqualPower(voice.pan, left, right);
+        const float share = 1.0f / static_cast<float>(src);
+        for (UINT32 s = 0; s < src; ++s) {
+            matrix[s]       = left * share;
+            matrix[s + src] = right * share;
+        }
+    } else {
+        // Stereo, balanced: passed straight through at the centre.
+        matrix[0]       = std::min(1.0f, 1.0f - voice.pan);
+        matrix[1 + src] = std::min(1.0f, 1.0f + voice.pan);
+    }
+    (void)voice.xvoice->SetOutputMatrix(masterVoice_, src, dst, matrix.data(), operationSet);
+}
+
+void JustAudioEnginePlayer::ApplyRate(AudioVoice& voice, UINT32 operationSet) {
+    if (!voice.xvoice) return;
+    // Pitch and speed both resample: the rate is their product.
+    const float ratio = std::clamp(voice.pitch * voice.speed,
+                                   XAUDIO2_MIN_FREQ_RATIO, kMaxFrequencyRatio);
+    (void)voice.xvoice->SetFrequencyRatio(ratio, operationSet);
+}
+
+void JustAudioEnginePlayer::ApplyLowPass(AudioVoice& voice, float hz, UINT32 operationSet) {
+    if (!voice.xvoice || !voice.spatial) return;
+    // A one-pole filter at its largest coefficient passes everything
+    // through: an open filter costs the sound nothing.
+    float coefficient = XAUDIO2_MAX_FILTER_FREQUENCY;
+    const float rate = static_cast<float>(voice.sampleRate);
+    if (hz > 0.0f && hz < 20000.0f && hz < rate / 2.0f) {
+        // XAudio2CutoffFrequencyToOnePoleCoefficient.
+        const float t = 1.0f - 2.0f * hz / rate;
+        coefficient = std::clamp(1.0f - t * t, 0.0f, XAUDIO2_MAX_FILTER_FREQUENCY);
+    }
+    XAUDIO2_FILTER_PARAMETERS filter{LowPassOnePoleFilter, coefficient, 1.0f};
+    (void)voice.xvoice->SetFilterParameters(&filter, operationSet);
+}
 
 void JustAudioEnginePlayer::SetEffect(
     const std::string& voiceId,
@@ -655,6 +725,36 @@ void JustAudioEnginePlugin::HandleMethodCall(
         if (const int* v = std::get_if<int>(&it->second)) return *v;
         return def;
     };
+    // A list of ids; anything not a string stays in place as "" (no voice),
+    // so the values that go with the ids after it still line up.
+    auto strs = [&](const char* k) -> std::vector<std::string> {
+        std::vector<std::string> out;
+        auto it = args->find(flutter::EncodableValue(k));
+        if (it == args->end()) return out;
+        if (const auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+            out.reserve(list->size());
+            for (const auto& v : *list) {
+                const auto* s = std::get_if<std::string>(&v);
+                out.push_back(s ? *s : std::string{});
+            }
+        }
+        return out;
+    };
+    // A Float64List arrives as a vector of doubles; a plain list is taken too.
+    auto dbls = [&](const char* k) -> std::vector<double> {
+        auto it = args->find(flutter::EncodableValue(k));
+        if (it == args->end()) return {};
+        if (const auto* v = std::get_if<std::vector<double>>(&it->second)) return *v;
+        std::vector<double> out;
+        if (const auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+            out.reserve(list->size());
+            for (const auto& v : *list) {
+                const double* d = std::get_if<double>(&v);
+                out.push_back(d ? *d : 0.0);
+            }
+        }
+        return out;
+    };
 
     if (name == "initialize") {
         result->Success(flutter::EncodableValue(player_->Initialize()));
@@ -677,7 +777,8 @@ void JustAudioEnginePlugin::HandleMethodCall(
     } else if (name == "play") {
         std::string id = player_->PlayVoice(str("sourceId"),
             (float)dbl("volume", 1.0), bln("loop"), (float)dbl("pan"),
-            (float)dbl("pitch", 1.0), (float)dbl("speed", 1.0));
+            (float)dbl("pitch", 1.0), (float)dbl("speed", 1.0),
+            bln("spatial"), (float)dbl("lowPass"));
         flutter::EncodableMap res;
         res[flutter::EncodableValue("voiceId")] =
             id.empty() ? flutter::EncodableValue() : flutter::EncodableValue(id);
@@ -699,13 +800,9 @@ void JustAudioEnginePlugin::HandleMethodCall(
     } else if (name == "fadeVolume")    { player_->FadeVoiceVolume(str("voiceId"), (float)dbl("target"), itg("durationMs", 1000)); result->Success(flutter::EncodableValue());
     } else if (name == "cancelFade")    { player_->CancelVoiceFade(str("voiceId")); result->Success(flutter::EncodableValue());
     } else if (name == "setGlobalVolume") { player_->SetGlobalVolume((float)dbl("volume", 1.0)); result->Success(flutter::EncodableValue());
-    } else if (name == "set3DPosition") { player_->SetVoice3DPosition(str("voiceId"), (float)dbl("x"), (float)dbl("y"), (float)dbl("z")); result->Success(flutter::EncodableValue());
-    } else if (name == "setListener3D") {
-        player_->SetListener3D(
-            (float)dbl("px"), (float)dbl("py"), (float)dbl("pz"),
-            (float)dbl("fx"), (float)dbl("fy"), (float)dbl("fz"),
-            (float)dbl("ux"), (float)dbl("uy"), (float)dbl("uz"));
-        result->Success(flutter::EncodableValue());
+    } else if (name == "setVoiceMixes") { player_->SetVoiceMixes(strs("ids"), dbls("values")); result->Success(flutter::EncodableValue());
+    } else if (name == "setVolumes")    { player_->SetVolumes(strs("ids"), dbls("values"));    result->Success(flutter::EncodableValue());
+    } else if (name == "stopMany")      { player_->StopVoices(strs("ids"));                    result->Success(flutter::EncodableValue());
     } else if (name == "setEffect") {
         std::map<std::string, double> params;
         auto pit = args->find(flutter::EncodableValue("params"));

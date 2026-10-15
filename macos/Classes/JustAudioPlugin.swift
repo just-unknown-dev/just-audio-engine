@@ -51,12 +51,17 @@ public class JustAudioEnginePlugin: NSObject, FlutterPlugin {
                 loop:     args["loop"]     as? Bool   ?? false,
                 pan:      args["pan"]      as? Double ?? 0.0,
                 pitch:    args["pitch"]    as? Double ?? 1.0,
-                speed:    args["speed"]    as? Double ?? 1.0
+                speed:    args["speed"]    as? Double ?? 1.0,
+                spatial:  args["spatial"]  as? Bool   ?? false,
+                lowPass:  args["lowPass"]  as? Double ?? 0.0
             ))
         case "stop":            p.stop(voiceId: args["voiceId"] as! String);                    result(nil)
+        case "stopMany":        p.stopMany(ids: args["ids"] as? [String] ?? []);                result(nil)
         case "pause":           p.pause(voiceId: args["voiceId"] as! String);                   result(nil)
         case "resume":          p.resume(voiceId: args["voiceId"] as! String);                  result(nil)
         case "setVolume":       p.setVolume(voiceId: args["voiceId"] as! String, volume: args["volume"] as! Double);   result(nil)
+        case "setVolumes":      p.setVolumes(ids: args["ids"] as? [String] ?? [], values: channelDoubles(args["values"]));    result(nil)
+        case "setVoiceMixes":   p.setVoiceMixes(ids: args["ids"] as? [String] ?? [], values: channelDoubles(args["values"])); result(nil)
         case "setLoop":         p.setLoop(voiceId: args["voiceId"] as! String, loop: args["loop"] as! Bool);           result(nil)
         case "setPan":          p.setPan(voiceId: args["voiceId"] as! String, pan: args["pan"] as! Double);            result(nil)
         case "setPitch":        p.setPitch(voiceId: args["voiceId"] as! String, pitch: args["pitch"] as! Double);      result(nil)
@@ -66,11 +71,22 @@ public class JustAudioEnginePlugin: NSObject, FlutterPlugin {
         case "fadeVolume":      p.fadeVolume(voiceId: args["voiceId"] as! String, target: args["target"] as! Double, durationMs: args["durationMs"] as! Int); result(nil)
         case "cancelFade":      p.cancelFade(voiceId: args["voiceId"] as! String); result(nil)
         case "setGlobalVolume": p.setGlobalVolume(volume: args["volume"] as! Double); result(nil)
-        case "set3DPosition":   p.set3DPosition(voiceId: args["voiceId"] as! String, x: args["x"] as! Double, y: args["y"] as! Double, z: args["z"] as! Double); result(nil)
-        case "setListener3D":   p.setListener3D(px: args["px"] as! Double, py: args["py"] as! Double, pz: args["pz"] as! Double, fx: args["fx"] as! Double, fy: args["fy"] as! Double, fz: args["fz"] as! Double, ux: args["ux"] as! Double, uy: args["uy"] as! Double, uz: args["uz"] as! Double); result(nil)
         case "setEffect":       p.setEffect(voiceId: args["voiceId"] as! String, effectType: args["effectType"] as! String, params: args["params"] as? [String: Double] ?? [:]); result(nil)
         case "clearEffects":    p.clearEffects(voiceId: args["voiceId"] as! String); result(nil)
         default:                result(FlutterMethodNotImplemented)
         }
     }
+}
+
+/// A list of doubles from the channel: a Float64List arrives as typed data,
+/// a plain list as numbers.
+private func channelDoubles(_ value: Any?) -> [Double] {
+    if let typed = value as? FlutterStandardTypedData {
+        guard typed.type == .float64 else { return [] }
+        var values = [Double](repeating: 0, count: typed.data.count / MemoryLayout<Double>.size)
+        // Copied, not read in place: the bytes need not be 8-byte aligned.
+        _ = values.withUnsafeMutableBytes { typed.data.copyBytes(to: $0) }
+        return values
+    }
+    return (value as? [NSNumber])?.map { $0.doubleValue } ?? []
 }

@@ -41,6 +41,7 @@ class AudioStream {
       _sourceId!,
       volume: volume,
       loop: loop,
+      busName: channel.name,
     );
 
     if (_voiceId != null) {

@@ -29,6 +29,18 @@ void main() {
     expect(calls, ['cancelFade', 'setLoop']);
   });
 
+  test('with no plugin at all, nothing loads, plays or throws', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          throw MissingPluginException();
+        });
+    final backend = NativeAudioBackend();
+    expect(await backend.initialize(), isFalse);
+    expect(await backend.loadSource('assets/a.wav'), isNull);
+    expect(await backend.playVoice('src_1'), isNull);
+    expect(await backend.isVoiceActive('v_1'), isFalse);
+  });
+
   test('a platform error is still only reported', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
