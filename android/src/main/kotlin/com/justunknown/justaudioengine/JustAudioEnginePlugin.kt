@@ -71,8 +71,7 @@ class JustAudioEnginePlugin : FlutterPlugin, MethodCallHandler {
             "fadeVolume"    -> { p.fadeVolume(call.argument("voiceId")!!, call.argument("target")!!, call.argument("durationMs")!!); result.success(null) }
             "cancelFade"    -> { p.cancelFade(call.argument("voiceId")!!); result.success(null) }
             "setGlobalVolume" -> { p.setGlobalVolume(call.argument("volume")!!); result.success(null) }
-            "setEffect"     -> { p.setEffect(call.argument("voiceId")!!, call.argument("effectType")!!, call.argument("params")!!); result.success(null) }
-            "clearEffects"  -> { p.clearEffects(call.argument("voiceId")!!); result.success(null) }
+            "setEffects"    -> { p.setEffects(call.argument("voiceId")!!, call.argument<List<*>>("effects") ?: emptyList<Any>()); result.success(null) }
             else            -> result.notImplemented()
         }
     }

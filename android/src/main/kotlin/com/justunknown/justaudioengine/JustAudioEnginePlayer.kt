@@ -23,11 +23,13 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * High-performance Android audio player.
+ * The Android player.
  *
- * - SFX (short clips ≤ 1 MB) use SoundPool for hardware-accelerated low-latency playback.
- * - Music / streaming (large files) use MediaPlayer for client-side decoding.
- * - DSP effects applied via android.media.audiofx APIs.
+ * - Sound effects play on SoundPool, decoded once, with low latency.
+ * - Streamed sources (music) play on a MediaPlayer each, read as they play.
+ * - Effects: a streamed voice takes a reverb (an auxiliary effect on the
+ *   output mix) and an equaliser band (on its own session). SoundPool has
+ *   no effects, and neither has a low-pass or high-pass: those are skipped.
  * - 3-D audio is worked out in Dart: a spatial voice gets its gain, pan and
  *   pitch from setVoiceMixes. Neither SoundPool nor MediaPlayer has a
  *   per-voice filter, so the low-pass cutoff is not applied here.
@@ -85,6 +87,9 @@ class JustAudioEnginePlayer(private val context: Context) {
 
         /** Effects on a streamed voice — held, or the GC releases them under it. */
         var effects: List<AudioEffect> = emptyList()
+
+        /** Whether its player sends to an auxiliary effect (the reverb). */
+        var auxAttached = false
 
         /** Output gains: volume × global volume × pan law. */
         var left = 0f
@@ -496,8 +501,10 @@ class JustAudioEnginePlayer(private val context: Context) {
         }
     }
 
+    /** Sets the voice's volume: a fade running on it stops. */
     fun setVolume(voiceId: String, volume: Double) {
         val v = voices[voiceId] ?: return
+        v.fadeGeneration++
         v.volume = volume.toFloat().coerceIn(0f, 1f)
         applyMix(v)
     }
@@ -560,12 +567,12 @@ class JustAudioEnginePlayer(private val context: Context) {
         }
     }
 
-    fun isVoiceActive(voiceId: String): Boolean {
-        val v = voices[voiceId] ?: return false
-        // SoundPool cannot tell whether a stream still plays: a sound effect
-        // counts as active until its end clock runs out or it is stopped.
-        return v.player?.isPlaying ?: true
-    }
+    /**
+     * Whether the voice is still there, playing or paused: until it is
+     * stopped, or its end (a streamed voice's completion, a sound effect's
+     * end clock) has come.
+     */
+    fun isVoiceActive(voiceId: String): Boolean = voices.containsKey(voiceId)
 
     fun setProtected(voiceId: String, protect: Boolean) {
         voices[voiceId]?.isProtected = protect
@@ -607,47 +614,65 @@ class JustAudioEnginePlayer(private val context: Context) {
 
     // ── DSP effects ───────────────────────────────────────────────────────────
 
-    fun setEffect(voiceId: String, effectType: String, params: Map<String, Any>) {
-        clearEffects(voiceId)
-
+    /**
+     * Sets the voice's [effects], in order, in place of the ones it had:
+     * each a map of `type` and `params`. Only a streamed voice takes any (a
+     * MediaPlayer has an audio session; SoundPool has none), and only
+     * `reverb` and `eq`; the rest are skipped, as is an effect the device
+     * refuses.
+     */
+    fun setEffects(voiceId: String, effects: List<*>) {
         val v = voices[voiceId] ?: return
+        releaseEffects(v)
         val mp = v.player ?: return
-        val audioSessionId = mp.audioSessionId
-
-        val effects = mutableListOf<AudioEffect>()
-        when (effectType) {
-            "reverb" -> {
-                val reverb = EnvironmentalReverb(0, audioSessionId)
-                reverb.enabled = true
-                val roomSize = (params["roomSize"] as? Double ?: 0.5) * 1000
-                reverb.roomLevel = roomSize.toInt().toShort()
-                effects.add(reverb)
-            }
-            "lowpass", "highpass", "bandpass", "eq" -> {
-                val eq = Equalizer(0, audioSessionId)
-                eq.enabled = true
-                // Apply a simple boost/cut to the nearest band.
-                val freqHz = (params["frequency"] as? Double ?: 1000.0) * 1000 // mHz
-                val gainDb = (params["gain"] as? Double ?: 0.0).toInt()
-                for (band in 0 until eq.numberOfBands) {
-                    val center = eq.getCenterFreq(band.toShort()) // mHz
-                    if (center >= freqHz.toLong()) {
-                        val current = eq.getBandLevel(band.toShort())
-                        eq.setBandLevel(band.toShort(), (current + gainDb * 100).toShort())
-                        break
+        val made = mutableListOf<AudioEffect>()
+        for (effect in effects) {
+            val spec = effect as? Map<*, *> ?: continue
+            val params = spec["params"] as? Map<*, *> ?: emptyMap<Any, Any>()
+            fun number(key: String, fallback: Double) = (params[key] as? Number)?.toDouble() ?: fallback
+            try {
+                when (spec["type"]) {
+                    "reverb" -> {
+                        // An auxiliary effect: made on the output mix
+                        // (session 0), then the player sends to it. The
+                        // device may refuse it (some need the app to hold
+                        // MODIFY_AUDIO_SETTINGS); then it is skipped.
+                        val reverb = EnvironmentalReverb(0, 0)
+                        val room = number("roomSize", 0.5).coerceIn(0.0, 1.0)
+                        reverb.decayTime = ((0.5 + room * 2.5) * 1000).toInt()
+                        reverb.decayHFRatio = ((1.0 - number("damping", 0.5).coerceIn(0.0, 1.0)) * 1900 + 100).toInt().toShort()
+                        reverb.reverbLevel = 0
+                        reverb.enabled = true
+                        mp.attachAuxEffect(reverb.id)
+                        mp.setAuxEffectSendLevel(number("wetLevel", 0.33).coerceIn(0.0, 1.0).toFloat())
+                        v.auxAttached = true
+                        made.add(reverb)
+                    }
+                    "eq" -> {
+                        // The device's equaliser band that holds the
+                        // frequency, set to the gain asked for.
+                        val eq = Equalizer(0, mp.audioSessionId)
+                        val band = eq.getBand((number("frequency", 1000.0) * 1000).toInt())
+                        val range = eq.bandLevelRange
+                        val level = (number("gain", 0.0) * 100).toInt()
+                            .coerceIn(range[0].toInt(), range[1].toInt())
+                        if (band >= 0) eq.setBandLevel(band, level.toShort())
+                        eq.enabled = true
+                        made.add(eq)
                     }
                 }
-                effects.add(eq)
+            } catch (_: Exception) {
+                // Refused by this device: that effect is skipped.
             }
         }
-        v.effects = effects
-    }
-
-    fun clearEffects(voiceId: String) {
-        voices[voiceId]?.let { releaseEffects(it) }
+        v.effects = made
     }
 
     private fun releaseEffects(v: Voice) {
+        if (v.auxAttached) {
+            try { v.player?.attachAuxEffect(0) } catch (_: Exception) {}
+            v.auxAttached = false
+        }
         for (effect in v.effects) {
             try { effect.release() } catch (_: Exception) {}
         }

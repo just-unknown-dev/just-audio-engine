@@ -29,7 +29,13 @@ migrate_working_dir/
 .flutter-plugins-dependencies
 /build/
 /coverage/
+# Local path overrides for the monorepo: never published or committed.
+pubspec_overrides.yaml
 
 # Android related
 android/.gradle/
 android/build/
+
+# Swift Package Manager (darwin/)
+.build/
+.swiftpm/

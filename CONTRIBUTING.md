@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **just_audio_engine**! We welcome all contributions — bug fixes, new backends, documentation improvements, and more.
 
-`just_audio_engine` is the high-performance audio pipeline for [just_game_engine](https://pub.dev/packages/just_game_engine). It provides platform-native backends (AVAudioEngine on iOS/macOS, XAudio2 on Windows, OpenAL on Linux/Android, Web Audio API on web) behind a single Dart façade.
+`just_audio_engine` is the audio of [just_game_engine](https://pub.dev/packages/just_game_engine). It plays through each platform's own player (XAudio2 on Windows, AVAudioEngine on iOS and macOS, SoundPool and MediaPlayer on Android, OpenAL Soft on Linux, the Web Audio API on the web) behind one Dart API.
 
 ---
 
@@ -94,49 +94,64 @@ When opening a bug report, include:
 
 ## Development Setup
 
-| Tool | Minimum version | Recommended version |
-|------|-----------------| --------------------|
-| Flutter | 3.0.0 | 3.41.1 |
-| Dart SDK | 3.11.0 | 3.11.0 |
+| Tool | Minimum version |
+|------|-----------------|
+| Flutter | 3.44.0 |
+| Dart SDK | 3.12.0 |
 
 ```bash
-# From packages/just_audio_engine — run unit tests
+# Unit tests (the VM), and the layout guard (test/library_layout_test.dart)
 flutter test
+
+# The web backend's tests, in a browser
+flutter test --platform chrome test/backend/web/
 
 # Lint
 flutter analyze
 
-# Run the companion admin app (workspace root) to exercise the package end-to-end
-cd ../..
-flutter run
+# The native player on a device: the example app's integration tests
+cd example
+flutter test integration_test -d windows   # or macos, linux, an iPhone, a phone
 ```
+
+A change to a native player is built on every platform by CI (`.github/workflows/build.yml`), which builds the example app; run the integration tests on the platforms it touches.
 
 ---
 
 ## Package Structure
 
 ```
-packages/just_audio_engine/
-  lib/src/
-    audio_engine.dart        # Central façade — AudioEngine
-    audio_clip.dart          # Tracked playback handle
-    audio_stream.dart        # Chunked streaming playback
-    audio_bus.dart           # AudioBusGraph & channel routing
-    audio_effect.dart        # DSP effect parameter bags
-    audio_3d.dart            # Spatial audio types (position, listener)
-    voice_pool.dart          # VoicePool — bounded handle tracking
-    music_manager.dart       # MusicManager convenience wrapper
-    sound_effect_manager.dart# SoundEffectManager convenience wrapper
-    enums.dart               # AudioChannel, AudioState, AudioEffectType
-    backend/
-      audio_backend.dart     # AudioBackend abstract interface
-      audio_backend_factory.dart  # Platform-selecting factory
-      stub/                  # No-op stub (tests / unsupported platforms)
-      web/                   # Web Audio API backend
-      native/                # Native backend (FFI / platform channels)
+lib/
+  just_audio_engine.dart       # the public library: exports the three barrels
+  src/
+    backend/                   # layer 1: the platform contract
+      backend.dart             #   barrel
+      audio_backend.dart       #   AudioBackend
+      audio_backend_factory.dart  # createAudioBackend
+      audio_effect.dart        #   AudioEffect, AudioEffectType
+      audio_asset_key.dart     #   (internal) path → asset key
+      native_audio_backend.dart   # (internal) the method-channel bridge
+      web/                     #   (internal) the Web Audio backend and its helpers
+    spatial/                   # layer 1: 3-D sound, worked out in Dart
+      spatial.dart             #   barrel
+      audio_3d_position.dart, audio_3d_listener.dart,
+      audio_3d_settings.dart, audio_3d_mix.dart
+      audio_3d_mix_values.dart, audio_3d_voice.dart  # (internal)
+    playback/                  # layer 2: what a game plays
+      playback.dart            #   barrel
+      audio_engine.dart, audio_channel.dart, audio_state.dart,
+      audio_stream.dart, music_manager.dart, sound_effect_manager.dart
+      audio_clip.dart, clip_host.dart, voice_pool.dart  # (internal)
+android/                       # SoundPool + MediaPlayer (Kotlin)
+darwin/                        # AVAudioEngine, one source for iOS and macOS (Swift; CocoaPods and SwiftPM)
+linux/                         # OpenAL Soft + libsndfile (C++)
+windows/                       # XAudio2 + Media Foundation (C++)
+example/                       # a runnable app, and integration tests of the native players
 ```
 
-All platform-specific code lives inside `backend/`. The rest of `lib/src/` is pure Dart and must remain platform-independent.
+A feature imports only its own layer or the one below; `backend/` and `spatial/` do not import each other. An internal file's declarations are `@internal`. `test/library_layout_test.dart` checks all of this. Tests mirror `lib/src/` (`test/backend/`, `test/spatial/`, `test/playback/`), with one fake backend in `test/support/`.
+
+All platform-specific code lives inside `backend/` and the native folders. The rest of `lib/src/` is pure Dart and must remain platform-independent.
 
 ---
 
@@ -147,7 +162,8 @@ All platform-specific code lives inside `backend/`. The rest of `lib/src/` is pu
 - Prefer `const` constructors wherever possible.
 - Do not introduce new dependencies without prior discussion in an issue.
 - `AudioBackend` is the only seam between platform code and Dart — do not call platform channels or FFI outside of `backend/`.
-- New `AudioEffectType` values require a corresponding entry in `AudioEffect` static factory methods and backend handling.
+- A new `AudioEffectType` needs its `AudioEffect` factory, handling in every backend that can do it, and a row in the support table (the `AudioEffectType` dartdoc and the README).
+- A native method is added to every platform's player, or answered as not implemented (the Dart side then does nothing).
 - Match the existing file and folder structure under `lib/src/`.
 
 ---
@@ -171,9 +187,9 @@ We use [Conventional Commits](https://www.conventionalcommits.org/):
 
 **Examples:**
 ```
-feat(just_audio_engine): add chorus AudioEffect type
+feat(just_audio_engine): add a delay AudioEffect type
 fix(just_audio_engine): guard against null voiceId in AudioStream.pause
-docs(just_audio_engine): document AudioBusGraph routing
+docs(just_audio_engine): document the effects support table
 test(just_audio_engine): cover AudioEngine.pauseSfx/resumeSfx
 ```
 

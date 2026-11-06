@@ -7,9 +7,13 @@
 #include <AL/alc.h>
 #include <AL/alext.h>   // OpenAL Soft extensions (HRTF, effects, stereo angles)
 
+#include <sndfile.h>
+
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -21,13 +25,34 @@
 // ── C++ impl ──────────────────────────────────────────────────────────────────
 
 struct JASource {
-    ALuint buffer   = 0;
+    ALuint buffer   = 0;            // decoded; 0 for a streamed source
     int    channels = 1;            // 1 or 2; more are refused at load
+    int    rate     = 0;
+    bool   stream   = false;        // read from [path] by each voice as it plays
     std::string path;               // the resolved file
     // (L+R)/2 of a stereo buffer, made the first time a spatial voice plays
     // it (see EnsureMonoFold). 0 = not made.
     ALuint monoBuffer = 0;
     bool   foldFailed = false;
+};
+
+// A streamed voice's file and the OpenAL buffers queued from it, refilled
+// by the poller as the source plays them.
+struct JAStream {
+    static constexpr int kBuffers = 4;   // each a quarter of a second
+    SNDFILE* file = nullptr;
+    int      channels = 1;              // in the file
+    int      rate = 0;
+    bool     fold = false;              // a spatial voice of a stereo file: (L+R)/2
+    bool     finished = false;          // the file is over (and does not loop)
+    ALuint   buffers[kBuffers] = {};
+    ~JAStream() { if (file) sf_close(file); }
+};
+
+// One effect of a voice's chain, as Dart sent it.
+struct JAEffect {
+    std::string type;
+    std::map<std::string, double> params;
 };
 
 struct JAVoice {
@@ -41,20 +66,28 @@ struct JAVoice {
     // Low-pass cutoff in Hz from play / setVoiceMixes, spatial voices only.
     // 0 = open.
     float  lowPass = 0.0f;
-    // Cutoff in Hz of a 'lowpass' effect. 0 = none.
+    // Cutoffs in Hz of a 'lowpass' and a 'highpass' effect. 0 = none.
     float  effectLowPass = 0.0f;
+    float  effectHighPass = 0.0f;
     bool   loop   = false;
+    bool   paused = false;
     bool   isProtected = false;
     bool   spatial = false;
     // Plays a stereo buffer unspatialized: its pan is a balance.
     bool   stereo  = false;
-    ALuint filter = 0;              // EFX direct low-pass. 0 = none
+    ALuint filter = 0;              // EFX direct filter. 0 = none
     ALuint effect = 0;              // EFX effect on aux send 0, and its slot
     ALuint effectSlot = 0;
     std::string sourceId;
-    // Bumped by each fade, by CancelVoiceFade and by SetVoiceMixes: an
-    // older fade stops.
-    int    fadeGeneration = 0;
+    // A streamed voice's file and buffers; null for a decoded one.
+    std::shared_ptr<JAStream> stream;
+    // A fade the poller steps: from [fadeFrom] to [fadeTo] over [fadeMs]
+    // from [fadeStart]. Any volume set stops it.
+    bool   fading   = false;
+    float  fadeFrom = 0.0f;
+    float  fadeTo   = 0.0f;
+    int    fadeMs   = 0;
+    std::chrono::steady_clock::time_point fadeStart;
 };
 
 class JustAudioPlayerLinux {
@@ -93,9 +126,8 @@ public:
     void SetVoiceVolumes(const std::vector<std::string>& ids, const std::vector<double>& values);
     void StopVoices(const std::vector<std::string>& ids);
 
-    void SetEffect(const std::string& voiceId, const std::string& effectType,
-                   const std::map<std::string, double>& params);
-    void ClearEffects(const std::string& voiceId);
+    // The voice's effects, in order, in place of the ones it had.
+    void SetEffects(const std::string& voiceId, const std::vector<JAEffect>& effects);
 
     void SetEventCallback(std::function<void(const std::string&)> cb);
 
@@ -133,7 +165,8 @@ private:
 
     std::function<void(const std::string&)> onVoiceEnded_;
 
-    // Background poller (detects stopped voices).
+    // The poller: finds voices that ended, steps fades and feeds streams,
+    // every 16 ms. One thread, joined by Dispose.
     std::thread        pollerThread_;
     std::atomic<bool>  pollerRunning_{false};
     void StartPoller();
@@ -143,10 +176,20 @@ private:
     void ApplyPan(JAVoice& v);      // and the gain, which carries the pan law
     void ApplyGain(const JAVoice& v);
     void ApplyPitch(const JAVoice& v);
-    void ApplyLowPass(const JAVoice& v);
+    void ApplyLowPass(JAVoice& v);  // the direct filter: low-pass, high-pass or both
+    void SetVolumeLocked(JAVoice& v, float volume);
+    void StepFades();
+    bool FillStreamBuffer(JAVoice& v, ALuint buffer);
+    void FeedStream(JAVoice& v);
     void ClearVoiceEffects(JAVoice& v);
     void ReleaseEffect(JAVoice& v);
-    void ReleaseVoice(JAVoice& v);  // stops it, frees its source, filter, effect
+    void ReleaseVoice(JAVoice& v);  // stops it, frees its source, filter, effect, stream
+
+    // Buffers of disposed sources that a voice still played when they were
+    // let go: deleted once no voice holds them. With mutex_ held.
+    std::vector<ALuint> orphanBuffers_;
+    void DeleteBuffer(ALuint buffer);
+    void DeleteOrphanBuffers();
     void BeginBatch();
     void EndBatch();
 

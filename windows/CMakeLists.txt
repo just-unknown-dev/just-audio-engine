@@ -19,8 +19,9 @@ target_include_directories(${PLUGIN_NAME} INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(${PLUGIN_NAME} PRIVATE
   flutter
   flutter_wrapper_plugin
-  # XAudio2 / X3DAudio / WASAPI
+  # XAudio2 (with its reverb), and the base of the biquad effect (XAPO)
   xaudio2
+  xapobase
   ole32
   # Media Foundation (decoding)
   mf

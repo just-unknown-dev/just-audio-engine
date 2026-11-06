@@ -24,8 +24,23 @@ TESTING.md
 TEST_RESULTS.md
 API.md
 
-# Build outputs
+# Build outputs (pub reads this file instead of .gitignore)
 build/
+coverage/
+.build/
+.swiftpm/
+android/.gradle/
+pubspec_overrides.yaml
+
+# The example's platform runners and CI: build them from the repository.
+# pub.dev shows example/lib/main.dart.
+example/android/
+example/ios/
+example/macos/
+example/linux/
+example/windows/
+example/web/
+.github/
 
 # OS files
 .DS_Store

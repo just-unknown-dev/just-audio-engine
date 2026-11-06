@@ -1,6 +1,6 @@
 name: just_audio_engine
 description: "Game audio for Flutter: sound effects, music, streams and 3D sound, worked out in Dart and played natively by XAudio2, AVAudioEngine, OpenAL Soft, SoundPool and Web Audio."
-version: 1.1.0
+version: 2.0.0
 homepage: https://github.com/just-unknown-dev/just-audio-engine
 repository: https://github.com/just-unknown-dev/just-audio-engine
 issue_tracker: https://github.com/just-unknown-dev/just-audio-engine/issues
@@ -30,6 +30,7 @@ dependencies:
   web: ^1.1.1
 
 dev_dependencies:
+  fake_async: ^1.3.0
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
@@ -44,10 +45,14 @@ flutter:
       android:
         package: com.justunknown.justaudioengine
         pluginClass: JustAudioEnginePlugin
+      # iOS and macOS share one player: darwin/ (CocoaPods and Swift
+      # Package Manager).
       ios:
         pluginClass: JustAudioEnginePlugin
+        sharedDarwinSource: true
       macos:
         pluginClass: JustAudioEnginePlugin
+        sharedDarwinSource: true
       windows:
         pluginClass: JustAudioEnginePlugin
       linux:

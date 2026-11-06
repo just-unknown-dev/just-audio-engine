@@ -1,3 +1,63 @@
+## 2.0.0
+
+A restructure (feature folders, 3-D names that say so, one effects API), streams that stream, and fixes on every platform: web assets load, Windows reports a sound's end at once and no longer frees audio it is playing, and iOS/macOS survive interruptions and output changes.
+
+### Breaking
+
+* Renamed (3-D names carry the tag):
+  * `AudioSpatial` → `Audio3DSettings`
+  * `AudioSpatialMix` → `Audio3DMix`
+  * `AudioRolloff` → `Audio3DRolloff` (its values `inverse`, `linear`, `none` are unchanged, so saved names still load)
+  * `playSfx(position3d:, spatial:)` and `SoundEffectManager.play(position3d:, spatial:)` → `position3D:`, `settings3D:`
+  * `AudioEngine.setSfxSpatial` → `setSfx3DSettings`
+  * `AudioEngine.debugActiveClips` (ID → clip) → `debugActiveSfx` (ID → asset path; `debugActiveClips.values.map((c) => c.path)` is `debugActiveSfx.values`)
+* Streams belong to the engine: `AudioStream(path:, channel:)` + `open(backend, voicePool:)` → `AudioEngine.openStream(path, {channel})`, which returns the stream, or null when it cannot load. `AudioEngine.voicePool` is gone.
+* Effects: `AudioEffectType` is `reverb`, `lowpass`, `highpass`, `eq` (`bandpass`, `distortion`, `chorus` and `delay` did nothing, or nothing on most platforms, and are gone, as is `AudioEffect.delay`). `AudioBackend.setVoiceEffect` + `clearVoiceEffects` → `setVoiceEffects(voiceId, effects)`, which sets the whole chain in order. `AudioEffect.toMap()` sends `type` (was `effectType`). `lowpass`/`highpass` default to `q: 0.7071` (no resonance).
+* `AudioBackend`: `playVoice(busName:)` and `setBusVolume` are gone; `setVoiceVolume` and `setBulkVoiceVolumes` stop a fade running on the voice; `setVoiceMixes`'s lists are the engine's own, reused next frame (copy them to keep them).
+* `AudioClip` is internal (it was exported, but only the engine could make one play).
+* `AudioEngine.withBackend` is a plain public constructor (it was `@visibleForTesting`, which flagged its documented use in apps).
+* Native method channel: `setEffects` (`voiceId`, `effects: [{type, params}]`) replaces `setEffect` and `clearEffects`; `loadSource` answers once the source has loaded (off the platform thread on Windows, iOS and macOS).
+* iOS: the audio session is `ambient` (it was `playback`): sound mixes with other apps and follows the ring/silent switch.
+* iOS and macOS share one source tree (`darwin/`, `sharedDarwinSource`), and build with CocoaPods or Swift Package Manager. iOS needs 13.0, macOS 10.15.
+
+### Added
+
+* `AudioEngine.openStream`, `setSfxEffects`, `debugVoiceOf` (a sound effect's voice ID).
+* `AudioStream.state` and `isDisposed`; `isPlaying` turns false when it plays to its end.
+* `AudioEffect` equality.
+* Every public member has dartdoc (`public_member_api_docs` is on).
+* A runnable example app (`example/`) for every platform, whose `integration_test/` checks the native player on a device.
+* `test/library_layout_test.dart`: every file is exported or internal, one barrel per folder, no loops, the layer order.
+
+### Changed
+
+* `lib/src` is organised by feature: `backend/` (the contract, effects, the native and web players), `spatial/` (3-D sound), `playback/` (the engine, streams, managers), one barrel each; layers `backend`, `spatial` → `playback`.
+* Streams are read as they play on every platform: XAudio2 buffers fed by a worker (Windows), `AVAudioPlayerNode.scheduleFile` (iOS, macOS), OpenAL buffer queues (Linux), MediaPlayer (Android, as before), a media element (web). A 3-minute track no longer becomes ~60 MB of PCM decoded on the UI thread.
+* Effects are a real chain on every platform that has them: Windows gained reverb (XAudio2) and low-pass, high-pass and EQ (a biquad effect); Linux gained high-pass; Android's reverb is an auxiliary effect sent to (it was created on the player's session, where it is not heard) and its EQ sets the band that holds the frequency.
+* The per-frame 3-D mix makes no objects: one reused batch per frame.
+* Fades on Windows and Linux are stepped by one worker the player joins (they were detached threads that outlived it); a fade reaches its target exactly.
+* `isVoiceActive` means "still there, playing or paused" on every platform.
+
+### Fixed
+
+* Web: app assets load. The URL was `assets/<key>` with `assets/assets/` cut back to `assets/`, so every `assets/…` sound fetched a 404; the URL is now Flutter's own (`ui_web.assetManager.getAssetUrl`), which also honours the asset base.
+* Windows: unloading (or disposing of) a source while a voice plays it no longer frees the audio XAudio2 is reading: each voice holds its source until it is gone.
+* Windows: a sound's end is reported at once (posted to the platform thread), not at the next call from Dart; finished voices no longer hold places in the voice pool.
+* iOS and macOS: after an interruption or an output change the engine is started again, and a sound played while it is stopped no longer raises "player started when engine not running"; a media-services reset builds a new engine. The podspec says the package's version and licence (BSD-3-Clause; it said 1.0.0 and MIT).
+* Overlapping `playMusic` calls leave only the last one playing (one could loop forever, protected from the voice pool), and a `stopMusic` while one loads stops it.
+* A channel volume change reaches streams, and a fade running on music or a stream goes on to its target at the new volume instead of overwriting it, or being overwritten.
+* A volume set during a fade is the one kept, on every platform.
+* `dispose()` before `initialize()`, twice, or with no audio plugin no longer throws; overlapping `initialize` calls start the backend once; a fade-out still running is cancelled by `dispose`.
+* Two engines (or a dispose racing a new engine): the newest has the native player and its events, and the old one's dispose no longer kills its session.
+* Web: the reverb impulse is built at the context's sample rate (a 44.1 kHz impulse threw on 48 kHz machines) and once per room, not on every sound; an effect the browser refuses no longer loses the sound's ID; pause and resume keep the place when pitch or speed is not 1.
+* Linux: a source disposed of while a voice plays it is freed once the voice is (it leaked).
+* Windows: a sound effect longer than a second loads. Its decode went round for ever on the player's thread, so it and every load after it never answered, and `dispose` (on the platform thread, which is the Dart thread on desktop) then waited for ever for that thread: closing the app, or an `Engine.dispose`, froze. `dispose` now also stops a decode or a stream read under way at its next sample, so it returns at once whatever is loading or playing.
+* A path played both as music and as a sound effect gets a source of each kind: the engine kept one source per path, so the second use played the first one's (music decoded whole, or a sound effect streamed). `unloadSource` lets go of both. Sounds of one path asked for while its source still loads share that load (each loaded a copy, and all but the last were kept until `dispose`).
+
+### Removed
+
+* `AudioBus`, `AudioBusGraph`, `AudioEngine.busGraph`, `AudioBackend.setBusVolume` (a second channel-volume path that every backend ignored), and the web's per-channel gain nodes.
+
 ## 1.1.0
 
 3D audio, worked out once in Dart and the same on every platform; Linux builds; and fixes on every platform.

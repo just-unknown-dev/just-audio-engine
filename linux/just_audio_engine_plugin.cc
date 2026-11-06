@@ -185,21 +185,33 @@ static FlMethodResponse* handle_method(JustAudioPlayerLinux* p, FlMethodCall* ca
     if (strcmp(name, "fadeVolume")    == 0) { p->FadeVoiceVolume(str("voiceId"), (float)dbl("target"), itg("durationMs", 1000)); return Ok(); }
     if (strcmp(name, "cancelFade")    == 0) { p->CancelVoiceFade(str("voiceId")); return Ok(); }
     if (strcmp(name, "setGlobalVolume") == 0) { p->SetGlobalVolume((float)dbl("volume", 1.0)); return Ok(); }
-    if (strcmp(name, "setEffect") == 0) {
-        std::map<std::string, double> params;
-        FlValue* pm = Arg(args, "params");
-        if (pm && fl_value_get_type(pm) == FL_VALUE_TYPE_MAP) {
-            for (size_t i = 0; i < fl_value_get_length(pm); ++i) {
-                FlValue* k = fl_value_get_map_key(pm, i);
-                double v = 0.0;
-                if (fl_value_get_type(k) == FL_VALUE_TYPE_STRING && AsDouble(fl_value_get_map_value(pm, i), v))
-                    params[fl_value_get_string(k)] = v;
+    if (strcmp(name, "setEffects") == 0) {
+        // [{type, params: {name: number}}, ...], in order.
+        std::vector<JAEffect> effects;
+        FlValue* list = Arg(args, "effects");
+        if (list && fl_value_get_type(list) == FL_VALUE_TYPE_LIST) {
+            for (size_t i = 0; i < fl_value_get_length(list); ++i) {
+                FlValue* item = fl_value_get_list_value(list, i);
+                if (fl_value_get_type(item) != FL_VALUE_TYPE_MAP) continue;
+                JAEffect effect;
+                FlValue* type = fl_value_lookup_string(item, "type");
+                if (type && fl_value_get_type(type) == FL_VALUE_TYPE_STRING)
+                    effect.type = fl_value_get_string(type);
+                FlValue* pm = fl_value_lookup_string(item, "params");
+                if (pm && fl_value_get_type(pm) == FL_VALUE_TYPE_MAP) {
+                    for (size_t j = 0; j < fl_value_get_length(pm); ++j) {
+                        FlValue* k = fl_value_get_map_key(pm, j);
+                        double v = 0.0;
+                        if (fl_value_get_type(k) == FL_VALUE_TYPE_STRING && AsDouble(fl_value_get_map_value(pm, j), v))
+                            effect.params[fl_value_get_string(k)] = v;
+                    }
+                }
+                effects.push_back(std::move(effect));
             }
         }
-        p->SetEffect(str("voiceId"), str("effectType"), params);
+        p->SetEffects(str("voiceId"), effects);
         return Ok();
     }
-    if (strcmp(name, "clearEffects") == 0) { p->ClearEffects(str("voiceId")); return Ok(); }
 
     return FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
 }
@@ -316,6 +328,14 @@ float LowPassGainHF(float cutoff) {
     return std::clamp(1.0f / std::sqrt(1.0f + r * r), 0.0f, 1.0f);
 }
 
+// EFX's high-pass is a low shelf at 250 Hz: give it the gain a one-pole
+// high-pass at [cutoff] has there. 0: open.
+float HighPassGainLF(float cutoff) {
+    if (cutoff <= 0.0f) return 1.0f;
+    const float r = 250.0f / cutoff;
+    return std::clamp(r / std::sqrt(1.0f + r * r), 0.0f, 1.0f);
+}
+
 // Room for the pan law's make-up gain (up to 1.19) and for volumes above 1,
 // as XAudio2 plays them; OpenAL clamps a source at 1 by default.
 constexpr float kMaxSourceGain = 4.0f;
@@ -387,10 +407,13 @@ void JustAudioPlayerLinux::Dispose() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [id, v] : voices_) ReleaseVoice(v);
     for (auto& [id, s] : sources_) {
-        alDeleteBuffers(1, &s.buffer);
+        if (s.buffer) alDeleteBuffers(1, &s.buffer);
         if (s.monoBuffer) alDeleteBuffers(1, &s.monoBuffer);
     }
     voices_.clear(); sources_.clear();
+    // No voice holds them now.
+    DeleteOrphanBuffers();
+    orphanBuffers_.clear();
 
     if (context_) { alcMakeContextCurrent(nullptr); alcDestroyContext(context_); context_ = nullptr; }
     if (device_)  { alcCloseDevice(device_); device_ = nullptr; }
@@ -439,12 +462,32 @@ bool JustAudioPlayerLinux::Decode(const std::string& file, std::vector<float>& s
     return true;
 }
 
-std::string JustAudioPlayerLinux::LoadSource(const std::string& path, bool, std::string& error) {
+std::string JustAudioPlayerLinux::LoadSource(const std::string& path, bool stream, std::string& error) {
     JASource src;
     src.path = ResolveAssetPath(path);
+    if (stream) {
+        // Read by each voice as it plays: only checked now.
+        SF_INFO info{};
+        SNDFILE* sf = sf_open(src.path.c_str(), SFM_READ, &info);
+        if (!sf) { error = src.path + ": " + sf_strerror(nullptr); return {}; }
+        sf_close(sf);
+        if (info.channels < 1 || info.channels > 2) {
+            error = src.path + " has " + std::to_string(info.channels) +
+                    " channels; only mono and stereo are supported";
+            return {};
+        }
+        src.stream = true;
+        src.channels = info.channels;
+        src.rate = info.samplerate;
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string id = "src_" + std::to_string(++srcCounter_);
+        sources_[id] = src;
+        return id;
+    }
     std::vector<float> samples;
     int rate = 0;
     if (!Decode(src.path, samples, src.channels, rate, error)) return {};
+    src.rate = rate;
 
     std::lock_guard<std::mutex> lock(mutex_);
     alGetError();
@@ -464,10 +507,29 @@ std::string JustAudioPlayerLinux::LoadSource(const std::string& path, bool, std:
 void JustAudioPlayerLinux::DisposeSource(const std::string& sourceId) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto it = sources_.find(sourceId); it != sources_.end()) {
-        alDeleteBuffers(1, &it->second.buffer);
-        if (it->second.monoBuffer) alDeleteBuffers(1, &it->second.monoBuffer);
+        // OpenAL refuses to delete a buffer a source still plays: a voice
+        // playing it plays on, and the buffer goes once the voice has.
+        DeleteBuffer(it->second.buffer);
+        DeleteBuffer(it->second.monoBuffer);
         sources_.erase(it);
     }
+}
+
+void JustAudioPlayerLinux::DeleteBuffer(ALuint buffer) {
+    if (!buffer) return;
+    alGetError();
+    alDeleteBuffers(1, &buffer);
+    if (alGetError() != AL_NO_ERROR) orphanBuffers_.push_back(buffer);
+}
+
+void JustAudioPlayerLinux::DeleteOrphanBuffers() {
+    std::vector<ALuint> still;
+    for (ALuint buffer : orphanBuffers_) {
+        alGetError();
+        alDeleteBuffers(1, &buffer);
+        if (alGetError() != AL_NO_ERROR) still.push_back(buffer);
+    }
+    orphanBuffers_.swap(still);
 }
 
 // A spatial voice pans as a point. The first time one plays a stereo source,
@@ -481,7 +543,8 @@ void JustAudioPlayerLinux::EnsureMonoFold(const std::string& sourceId) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = sources_.find(sourceId);
-        if (it == sources_.end() || it->second.channels != 2 ||
+        // A streamed source folds as it is read (JAStream::fold).
+        if (it == sources_.end() || it->second.stream || it->second.channels != 2 ||
             it->second.monoBuffer || it->second.foldFailed) return;
         file = it->second.path;
     }
@@ -534,16 +597,40 @@ std::string JustAudioPlayerLinux::PlayVoice(
     v.loop = loop;
     v.spatial = spatial;
     v.sourceId = sourceId;
-    // A spatial voice of a stereo source plays its mono fold; without one
-    // (the file could not be read again) it pans as a balance.
-    const ALuint buffer = spatial && src.monoBuffer ? src.monoBuffer : src.buffer;
-    v.stereo = buffer == src.buffer && src.channels == 2;
 
     alGetError();
     alGenSources(1, &v.source);
     if (alGetError() != AL_NO_ERROR) return {};   // out of sources
-    alSourcei(v.source, AL_BUFFER, (ALint)buffer);
-    alSourcei(v.source, AL_LOOPING, loop ? AL_TRUE : AL_FALSE);
+
+    if (src.stream) {
+        // Read from its file as it plays: a few buffers queued, refilled by
+        // the poller (FeedStream), round again at the end when it loops.
+        auto stream = std::make_shared<JAStream>();
+        SF_INFO info{};
+        stream->file = sf_open(src.path.c_str(), SFM_READ, &info);
+        if (!stream->file) { alDeleteSources(1, &v.source); return {}; }
+        stream->channels = info.channels;
+        stream->rate = info.samplerate;
+        // A spatial voice pans as a point: a stereo file is folded as read.
+        stream->fold = spatial && info.channels == 2;
+        alGenBuffers(JAStream::kBuffers, stream->buffers);
+        v.stream = stream;
+        v.stereo = !stream->fold && info.channels == 2;
+        int queued = 0;
+        for (ALuint buffer : stream->buffers) {
+            if (!FillStreamBuffer(v, buffer)) break;
+            alSourceQueueBuffers(v.source, 1, &buffer);
+            ++queued;
+        }
+        if (queued == 0) { ReleaseVoice(v); return {}; }
+    } else {
+        // A spatial voice of a stereo source plays its mono fold; without
+        // one (the file could not be read again) it pans as a balance.
+        const ALuint buffer = spatial && src.monoBuffer ? src.monoBuffer : src.buffer;
+        v.stereo = buffer == src.buffer && src.channels == 2;
+        alSourcei(v.source, AL_BUFFER, (ALint)buffer);
+        alSourcei(v.source, AL_LOOPING, loop ? AL_TRUE : AL_FALSE);
+    }
     // Placed relative to the listener, with no distance attenuation of
     // OpenAL's own: distance is worked out in Dart and arrives as gain.
     alSourcei(v.source, AL_SOURCE_RELATIVE, AL_TRUE);
@@ -592,25 +679,112 @@ void JustAudioPlayerLinux::ApplyPitch(const JAVoice& v) {
     alSourcef(v.source, AL_PITCH, std::max(0.0f, v.pitch * v.speed));
 }
 
-void JustAudioPlayerLinux::ApplyLowPass(const JAVoice& v) {
-    if (!v.filter) return;
-    // The lower of the voice's cutoff and a 'lowpass' effect's.
-    float cutoff = v.spatial && LowPassActive(v.lowPass) ? v.lowPass : 0.0f;
-    if (LowPassActive(v.effectLowPass) && (cutoff == 0.0f || v.effectLowPass < cutoff))
-        cutoff = v.effectLowPass;
-    alFilterf_(v.filter, AL_LOWPASS_GAINHF, LowPassGainHF(cutoff));
+void JustAudioPlayerLinux::ApplyLowPass(JAVoice& v) {
+    if (!efx_) return;
+    // The lower of the voice's cutoff and a 'lowpass' effect's; and a
+    // 'highpass' effect's.
+    float low = v.spatial && LowPassActive(v.lowPass) ? v.lowPass : 0.0f;
+    if (LowPassActive(v.effectLowPass) && (low == 0.0f || v.effectLowPass < low))
+        low = v.effectLowPass;
+    const float high = v.effectHighPass > 0.0f ? v.effectHighPass : 0.0f;
+    if (!v.filter) {
+        if (low == 0.0f && high == 0.0f) return;   // nothing to filter yet
+        alGenFilters_(1, &v.filter);
+    }
+    // EFX's filters are shelves: a low-pass cuts the highs, a high-pass the
+    // lows, a band-pass both.
+    if (low > 0.0f && high > 0.0f) {
+        alFilteri_(v.filter, AL_FILTER_TYPE, AL_FILTER_BANDPASS);
+        alFilterf_(v.filter, AL_BANDPASS_GAINHF, LowPassGainHF(low));
+        alFilterf_(v.filter, AL_BANDPASS_GAINLF, HighPassGainLF(high));
+    } else if (high > 0.0f) {
+        alFilteri_(v.filter, AL_FILTER_TYPE, AL_FILTER_HIGHPASS);
+        alFilterf_(v.filter, AL_HIGHPASS_GAINLF, HighPassGainLF(high));
+    } else {
+        alFilteri_(v.filter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+        alFilterf_(v.filter, AL_LOWPASS_GAINHF, LowPassGainHF(low));
+    }
     // A source copies the filter's settings when it is attached.
     alSourcei(v.source, AL_DIRECT_FILTER, (ALint)v.filter);
 }
 
 void JustAudioPlayerLinux::ReleaseVoice(JAVoice& v) {
     alSourceStop(v.source);
+    // Unqueue a streamed voice's buffers before they go.
+    alSourcei(v.source, AL_BUFFER, 0);
     // The source goes first: an effect slot still in use cannot be deleted.
     alDeleteSources(1, &v.source);
     v.source = 0;
     if (v.filter && alDeleteFilters_) alDeleteFilters_(1, &v.filter);
     v.filter = 0;
     ReleaseEffect(v);
+    if (v.stream) {
+        alDeleteBuffers(JAStream::kBuffers, v.stream->buffers);
+        v.stream.reset();
+    }
+}
+
+bool JustAudioPlayerLinux::FillStreamBuffer(JAVoice& v, ALuint buffer) {
+    JAStream& s = *v.stream;
+    if (s.finished) return false;
+    const sf_count_t want = std::max(1, s.rate / 4);
+    std::vector<float> data(static_cast<size_t>(want) * s.channels);
+    sf_count_t got = sf_readf_float(s.file, data.data(), want);
+    if (got <= 0 && v.loop) {
+        // Round again, from the start.
+        sf_seek(s.file, 0, SEEK_SET);
+        got = sf_readf_float(s.file, data.data(), want);
+    }
+    if (got <= 0) {
+        s.finished = true;
+        return false;
+    }
+    int channels = s.channels;
+    if (s.fold) {
+        for (sf_count_t i = 0; i < got; ++i) data[i] = 0.5f * (data[2 * i] + data[2 * i + 1]);
+        channels = 1;
+    }
+    alBufferData(buffer, channels == 2 ? AL_FORMAT_STEREO_FLOAT32 : AL_FORMAT_MONO_FLOAT32,
+                 data.data(), static_cast<ALsizei>(got * channels * sizeof(float)), s.rate);
+    return true;
+}
+
+void JustAudioPlayerLinux::FeedStream(JAVoice& v) {
+    // Each buffer the source has played is refilled and queued again.
+    ALint processed = 0;
+    alGetSourcei(v.source, AL_BUFFERS_PROCESSED, &processed);
+    while (processed-- > 0) {
+        ALuint buffer = 0;
+        alSourceUnqueueBuffers(v.source, 1, &buffer);
+        if (FillStreamBuffer(v, buffer)) alSourceQueueBuffers(v.source, 1, &buffer);
+    }
+    // Starved (it played every buffer before the poller came round): on.
+    ALint state = 0, queued = 0;
+    alGetSourcei(v.source, AL_SOURCE_STATE, &state);
+    alGetSourcei(v.source, AL_BUFFERS_QUEUED, &queued);
+    if (state == AL_STOPPED && queued > 0 && !v.paused) alSourcePlay(v.source);
+}
+
+void JustAudioPlayerLinux::SetVolumeLocked(JAVoice& v, float volume) {
+    // A volume set takes over from a fade.
+    v.fading = false;
+    v.volume = volume;
+    ApplyGain(v);
+}
+
+void JustAudioPlayerLinux::StepFades() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& [id, v] : voices_) {
+        if (!v.fading) continue;
+        const double elapsed = std::chrono::duration<double, std::milli>(now - v.fadeStart).count();
+        float t = v.fadeMs > 0 ? static_cast<float>(elapsed / v.fadeMs) : 1.0f;
+        if (t >= 1.0f) {
+            t = 1.0f;
+            v.fading = false;
+        }
+        v.volume = v.fadeFrom + (v.fadeTo - v.fadeFrom) * t;
+        ApplyGain(v);
+    }
 }
 
 void JustAudioPlayerLinux::BeginBatch() { if (alDeferUpdates_) alDeferUpdates_(); }
@@ -636,20 +810,23 @@ void JustAudioPlayerLinux::StopVoices(const std::vector<std::string>& ids) {
 
 void JustAudioPlayerLinux::PauseVoice(const std::string& voiceId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end()) alSourcePause(it->second.source);
+    if (auto it = voices_.find(voiceId); it != voices_.end()) {
+        it->second.paused = true;
+        alSourcePause(it->second.source);
+    }
 }
 
 void JustAudioPlayerLinux::ResumeVoice(const std::string& voiceId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end()) alSourcePlay(it->second.source);
+    if (auto it = voices_.find(voiceId); it != voices_.end()) {
+        it->second.paused = false;
+        alSourcePlay(it->second.source);
+    }
 }
 
 void JustAudioPlayerLinux::SetVoiceVolume(const std::string& voiceId, float v) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end()) {
-        it->second.volume = v;
-        ApplyGain(it->second);
-    }
+    if (auto it = voices_.find(voiceId); it != voices_.end()) SetVolumeLocked(it->second, v);
 }
 
 void JustAudioPlayerLinux::SetVoiceVolumes(const std::vector<std::string>& ids,
@@ -658,10 +835,7 @@ void JustAudioPlayerLinux::SetVoiceVolumes(const std::vector<std::string>& ids,
     BeginBatch();
     const size_t n = std::min(ids.size(), values.size());
     for (size_t i = 0; i < n; ++i) {
-        if (auto it = voices_.find(ids[i]); it != voices_.end()) {
-            it->second.volume = (float)values[i];
-            ApplyGain(it->second);
-        }
+        if (auto it = voices_.find(ids[i]); it != voices_.end()) SetVolumeLocked(it->second, (float)values[i]);
     }
     EndBatch();
 }
@@ -680,7 +854,7 @@ void JustAudioPlayerLinux::SetVoiceMixes(const std::vector<std::string>& ids,
         const float pan    = std::clamp((float)m[1], -1.0f, 1.0f);
         const float pitch  = (float)m[2];
         const float lowPass = v.spatial ? (float)m[3] : 0.0f;
-        ++v.fadeGeneration;   // this gain takes over from a fade
+        v.fading = false;   // this gain takes over from a fade
         // Only what changed goes to OpenAL.
         if (pan != v.pan) { v.volume = volume; v.pan = pan; ApplyPan(v); }
         else if (volume != v.volume) { v.volume = volume; ApplyGain(v); }
@@ -693,8 +867,14 @@ void JustAudioPlayerLinux::SetVoiceMixes(const std::vector<std::string>& ids,
 void JustAudioPlayerLinux::SetVoiceLoop(const std::string& voiceId, bool l) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto it = voices_.find(voiceId); it != voices_.end()) {
-        it->second.loop = l;
-        alSourcei(it->second.source, AL_LOOPING, l ? AL_TRUE : AL_FALSE);
+        JAVoice& v = it->second;
+        v.loop = l;
+        if (v.stream) {
+            // The feed goes round at the end of the file, or stops there.
+            if (l) v.stream->finished = false;
+            return;
+        }
+        alSourcei(v.source, AL_LOOPING, l ? AL_TRUE : AL_FALSE);
     }
 }
 
@@ -740,33 +920,26 @@ void JustAudioPlayerLinux::SetVoiceProtected(const std::string& voiceId, bool p)
 void JustAudioPlayerLinux::FadeVoiceVolume(
     const std::string& voiceId, float target, int durationMs)
 {
-    int generation = 0;
-    float start = 0;
-    { std::lock_guard<std::mutex> lock(mutex_);
-      auto it = voices_.find(voiceId);
-      if (it == voices_.end()) return;
-      // A fade already running on this voice stops where it is.
-      generation = ++it->second.fadeGeneration;
-      start = it->second.volume; }
-    std::thread([this, voiceId, target, durationMs, generation, start]() {
-        const int steps  = 50;
-        const int sleepMs = durationMs / steps;
-        const float delta = (target - start) / steps;
-        for (int i = 1; i <= steps; ++i) {
-            { std::lock_guard<std::mutex> lock(mutex_);
-              auto it = voices_.find(voiceId);
-              // Stopped, cancelled, or another fade took over.
-              if (it == voices_.end() || it->second.fadeGeneration != generation) return;
-              it->second.volume = start + delta * i;
-              ApplyGain(it->second); }
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
-        }
-    }).detach();
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = voices_.find(voiceId);
+    if (it == voices_.end()) return;
+    JAVoice& v = it->second;
+    if (durationMs <= 0) {
+        SetVolumeLocked(v, target);
+        return;
+    }
+    // From where it is now: a fade already running stops there. The poller
+    // steps it, so nothing outlives the player.
+    v.fadeFrom  = v.volume;
+    v.fadeTo    = target;
+    v.fadeMs    = durationMs;
+    v.fadeStart = std::chrono::steady_clock::now();
+    v.fading    = true;
 }
 
 void JustAudioPlayerLinux::CancelVoiceFade(const std::string& voiceId) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end()) ++it->second.fadeGeneration;
+    if (auto it = voices_.find(voiceId); it != voices_.end()) it->second.fading = false;
 }
 
 void JustAudioPlayerLinux::SetGlobalVolume(float v) {
@@ -775,56 +948,56 @@ void JustAudioPlayerLinux::SetGlobalVolume(float v) {
     if (context_) alListenerf(AL_GAIN, globalVolume_);
 }
 
-void JustAudioPlayerLinux::SetEffect(
-    const std::string& voiceId, const std::string& effectType,
-    const std::map<std::string, double>& params)
+void JustAudioPlayerLinux::SetEffects(
+    const std::string& voiceId, const std::vector<JAEffect>& effects)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!efx_) return;
     auto vit = voices_.find(voiceId);
     if (vit == voices_.end()) return;
     JAVoice& v = vit->second;
     ClearVoiceEffects(v);
+    if (!efx_) return;
 
-    if (effectType == "lowpass") {
-        // EFX has no low-pass effect: the voice's direct filter takes it.
-        auto f = params.find("frequency");
-        v.effectLowPass = (float)(f != params.end() ? f->second : 800.0);
-        if (!v.filter) {
-            alGenFilters_(1, &v.filter);
-            alFilteri_(v.filter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    for (const JAEffect& effect : effects) {
+        auto param = [&](const char* key, double fallback) {
+            auto it = effect.params.find(key);
+            return it == effect.params.end() ? fallback : it->second;
+        };
+        if (effect.type == "lowpass") {
+            // EFX has no low-pass or high-pass effect: the voice's direct
+            // filter takes them (ApplyLowPass).
+            v.effectLowPass = (float)param("frequency", 1000.0);
+        } else if (effect.type == "highpass") {
+            v.effectHighPass = (float)param("frequency", 1000.0);
+        } else if (effect.type == "reverb" && !v.effectSlot) {
+            // One reverb, on aux send 0, beside the direct path.
+            ALuint reverb = 0, slot = 0;
+            alGenEffects_(1, &reverb);
+            alGenAuxSlots_(1, &slot);
+            alEffecti_(reverb, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
+            const float room = (float)std::clamp(param("roomSize", 0.5), 0.0, 1.0);
+            const float damping = (float)std::clamp(param("damping", 0.5), 0.0, 1.0);
+            alEffectf_(reverb, AL_REVERB_DECAY_TIME, 0.5f + room * 2.5f);
+            alEffectf_(reverb, AL_REVERB_DECAY_HFRATIO, 0.1f + (1.0f - damping) * 1.9f);
+            alEffectf_(reverb, AL_REVERB_GAIN, (float)std::clamp(param("wetLevel", 0.33), 0.0, 1.0));
+            alAuxSlotI_(slot, AL_EFFECTSLOT_EFFECT, (ALint)reverb);
+            alSource3i(v.source, AL_AUXILIARY_SEND_FILTER, (ALint)slot, 0, AL_FILTER_NULL);
+            v.effect     = reverb;
+            v.effectSlot = slot;
         }
-        ApplyLowPass(v);
-        return;
+        // 'eq': EFX's equaliser works on a send, beside the direct path, not
+        // on the sound itself: skipped.
     }
-    if (effectType != "reverb") return;
-
-    ALuint effect, auxSlot;
-    alGenEffects_(1, &effect);
-    alGenAuxSlots_(1, &auxSlot);
-    alEffecti_(effect, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
-    float roomSize = (float)(params.count("roomSize") ? params.at("roomSize") : 0.5);
-    alEffectf_(effect, AL_REVERB_ROOM_ROLLOFF_FACTOR, roomSize * 10.0f);
-    alEffectf_(effect, AL_REVERB_DECAY_TIME, roomSize * 3.0f);
-
-    // The send runs beside the direct path and its low-pass filter.
-    alAuxSlotI_(auxSlot, AL_EFFECTSLOT_EFFECT, (ALint)effect);
-    alSource3i(v.source, AL_AUXILIARY_SEND_FILTER, (ALint)auxSlot, 0, AL_FILTER_NULL);
-    v.effect     = effect;
-    v.effectSlot = auxSlot;
-}
-
-void JustAudioPlayerLinux::ClearEffects(const std::string& voiceId) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = voices_.find(voiceId); it != voices_.end()) ClearVoiceEffects(it->second);
+    ApplyLowPass(v);
 }
 
 void JustAudioPlayerLinux::ClearVoiceEffects(JAVoice& v) {
     if (v.effectSlot)
         alSource3i(v.source, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL);
     ReleaseEffect(v);
-    if (v.effectLowPass != 0.0f) {
+    if (v.effectLowPass != 0.0f || v.effectHighPass != 0.0f) {
         v.effectLowPass = 0.0f;
+        v.effectHighPass = 0.0f;
         ApplyLowPass(v);
     }
 }
@@ -851,11 +1024,20 @@ void JustAudioPlayerLinux::StartPoller() {
             std::vector<std::string> ended;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                StepFades();
                 for (auto& [id, voice] : voices_) {
+                    if (voice.stream) FeedStream(voice);
                     if (voice.loop) continue;
                     ALint state;
                     alGetSourcei(voice.source, AL_SOURCE_STATE, &state);
-                    if (state == AL_STOPPED) ended.push_back(id);
+                    if (state != AL_STOPPED) continue;
+                    if (voice.stream) {
+                        // Stopped short of its end (starved) is not ended.
+                        ALint queued = 0;
+                        alGetSourcei(voice.source, AL_BUFFERS_QUEUED, &queued);
+                        if (!voice.stream->finished || queued > 0) continue;
+                    }
+                    ended.push_back(id);
                 }
                 for (const auto& id : ended) {
                     if (auto it = voices_.find(id); it != voices_.end()) {
@@ -863,6 +1045,7 @@ void JustAudioPlayerLinux::StartPoller() {
                         voices_.erase(it);
                     }
                 }
+                if (!orphanBuffers_.empty()) DeleteOrphanBuffers();
             }
             for (const auto& id : ended) {
                 if (onVoiceEnded_) onVoiceEnded_(id);
