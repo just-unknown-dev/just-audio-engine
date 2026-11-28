@@ -138,7 +138,16 @@ public:
     JustAudioEnginePlayer();
     ~JustAudioEnginePlayer();
 
+    // Answers an initialize, on the platform thread: whether audio started.
+    using InitDone = std::function<void(bool ok)>;
+
+    // Starts audio here and now.
     bool Initialize();
+    // Starts audio on the worker thread and answers [done] on the platform
+    // thread: opening the audio device can take half a second, and the
+    // game goes on loading meanwhile. Without a notifier (see SetNotifier),
+    // starts here and answers at once.
+    void InitializeAsync(InitDone done);
     // Stops everything. Loads still waiting are answered (as failed) when
     // [answer] is true; not while the engine itself is going away.
     void Dispose(bool answer = true);
@@ -224,6 +233,11 @@ private:
     std::mutex               pendingMutex_;
     std::vector<std::string> pendingEnded_;
     std::vector<LoadResult>  pendingLoads_;
+    // The worker's start, once it has run: whether it worked.
+    bool                     startDone_ = false;
+    bool                     startOk_ = false;
+    // Waiting for the worker's start; platform thread only.
+    InitDone                 initDone_;
 
     std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> eventSink_;
 
@@ -239,6 +253,8 @@ private:
     // way gives up at its next sample.
     std::atomic<bool>        workCancel_{false};
     bool                     workWanted_ = false;
+    // Set by InitializeAsync: the worker starts audio first.
+    bool                     startWanted_ = false;
     std::deque<LoadJob>      loadJobs_;
 
     void StartWorker();
@@ -248,6 +264,9 @@ private:
     bool StepFades();          // with mutex_ held; whether any fade runs
     void FeedStreams();        // takes mutex_ itself
     void RunLoad(LoadJob& job);
+    // Media Foundation, XAudio2 and the mastering voice; whether they
+    // started. On the platform thread or the worker.
+    bool StartAudio();
 
     // Decodes the whole file. On the worker, [cancel] is its workCancel_:
     // set, the decode stops and fails.

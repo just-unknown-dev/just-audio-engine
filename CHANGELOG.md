@@ -2,7 +2,13 @@
 
 ### Added
 
+* `AudioEngine.setSfxPitch(id, pitch)` and `setSfxSpeed(id, speed)`, and `SoundEffectManager.setPitch` and `setSpeed`: a sound effect's pitch and speed change while it plays (an engine note following its rpm), on every backend. A pitch or speed that is not a positive number, or an id that is not playing, does nothing.
 * `AudioEngine.shiftOrigin(x, y, z)`: every placed 3-D voice, the listener and the motion each is heard with move back by that much, so a game whose world's origin shifts (just_game_engine's floating origin) hears nothing jump and no Doppler from the shift.
+* `AudioEngine.isStarting`: whether `initialize` is under way. A sound asked for meanwhile plays once the backend has started.
+
+### Changed
+
+* **Windows: the audio device opens off the platform thread.** `initialize` starts Media Foundation and XAudio2 on the plugin's worker thread and answers once the device is open, so the app keeps running meanwhile. This took 0.4–0.7 s on a laptop, all of it on the platform thread, where Flutter also runs Dart. A plugin without a view (a headless engine) still starts audio at once.
 
 ## 2.0.0
 

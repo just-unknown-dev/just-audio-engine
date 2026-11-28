@@ -294,10 +294,37 @@ bool JustAudioEnginePlayer::Initialize() {
     HRESULT coResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     coInitialized_ = (coResult == S_OK);
 
+    if (!StartAudio()) {
+        if (!mfStarted_ && coInitialized_) { CoUninitialize(); coInitialized_ = false; }
+        return false;
+    }
+
+    StartWorker();
+    return true;
+}
+
+void JustAudioEnginePlayer::InitializeAsync(InitDone done) {
+    // No way back to the platform thread later: here.
+    if (!notifyView_) {
+        const bool ok = Initialize();
+        if (done) done(ok);
+        return;
+    }
+    // Start clean, as Initialize does (a hot restart).
+    if (xaudio2_ || masterVoice_ || mfStarted_ || worker_.joinable()) Dispose();
+    initDone_ = std::move(done);
+    StartWorker();
+    {
+        std::lock_guard<std::mutex> work(workMutex_);
+        startWanted_ = true;
+    }
+    workCv_.notify_one();
+}
+
+bool JustAudioEnginePlayer::StartAudio() {
     HRESULT hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) {
         OutputDebugStringA(("[JustAudio] " + HrText("MFStartup", hr) + "\n").c_str());
-        if (coInitialized_) { CoUninitialize(); coInitialized_ = false; }
         return false;
     }
     mfStarted_ = true;
@@ -320,8 +347,6 @@ bool JustAudioEnginePlayer::Initialize() {
     masterVoice_->GetVoiceDetails(&details);
     masterChannels_ = details.InputChannels > 0 ? details.InputChannels : 2;
     globalVolume_ = 1.0f;
-
-    StartWorker();
     return true;
 }
 
@@ -363,9 +388,14 @@ void JustAudioEnginePlayer::Dispose(bool answer) {
         std::lock_guard<std::mutex> pending(pendingMutex_);
         pendingEnded_.clear();
         loaded.swap(pendingLoads_);
+        startDone_ = false;
     }
+    InitDone starting = std::move(initDone_);
+    initDone_ = nullptr;
     if (!answer) return;
-    // A load still waiting is answered: the player it was for is gone.
+    // A start or a load still waiting is answered: the player it was for is
+    // gone.
+    if (starting) starting(false);
     for (LoadDone& done : unanswered) if (done) done("", "the player was disposed");
     for (LoadResult& result : loaded) if (result.done) result.done("", "the player was disposed");
 }
@@ -377,6 +407,7 @@ void JustAudioEnginePlayer::StartWorker() {
         std::lock_guard<std::mutex> work(workMutex_);
         workStop_ = false;
         workWanted_ = false;
+        startWanted_ = false;
     }
     workCancel_ = false;
     worker_ = std::thread([this]() { WorkerLoop(); });
@@ -410,19 +441,34 @@ void JustAudioEnginePlayer::WorkerLoop() {
     for (;;) {
         LoadJob job;
         bool haveJob = false;
+        bool start = false;
         {
             std::unique_lock<std::mutex> work(workMutex_);
             // A fade steps every 10 ms; streams are topped up at least
             // every 100 ms, and whenever a buffer of theirs ends.
-            workCv_.wait_for(work, std::chrono::milliseconds(fading ? 10 : 100),
-                             [this]() { return workStop_ || workWanted_ || !loadJobs_.empty(); });
+            workCv_.wait_for(work, std::chrono::milliseconds(fading ? 10 : 100), [this]() {
+                return workStop_ || workWanted_ || startWanted_ || !loadJobs_.empty();
+            });
             if (workStop_) break;
             workWanted_ = false;
-            if (!loadJobs_.empty()) {
+            start = startWanted_;
+            startWanted_ = false;
+            if (!start && !loadJobs_.empty()) {
                 job = std::move(loadJobs_.front());
                 loadJobs_.pop_front();
                 haveJob = true;
             }
+        }
+        if (start) {
+            // Opening the device; the platform thread hears when it is open.
+            const bool ok = StartAudio();
+            {
+                std::lock_guard<std::mutex> pending(pendingMutex_);
+                startDone_ = true;
+                startOk_ = ok;
+            }
+            Post();
+            continue;
         }
         if (haveJob) RunLoad(job);
         {
@@ -1100,10 +1146,19 @@ void JustAudioEnginePlayer::EmitVoiceEnded(const std::string& voiceId) {
 void JustAudioEnginePlayer::DrainPendingEvents() {
     std::vector<std::string> ended;
     std::vector<LoadResult> loaded;
+    bool started = false, startOk = false;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         std::swap(ended, pendingEnded_);
         std::swap(loaded, pendingLoads_);
+        started = startDone_;
+        startOk = startOk_;
+        startDone_ = false;
+    }
+    if (started && initDone_) {
+        InitDone done = std::move(initDone_);
+        initDone_ = nullptr;
+        done(startOk);
     }
     for (LoadResult& result : loaded) {
         if (result.done) result.done(result.id, result.error);
@@ -1262,7 +1317,9 @@ void JustAudioEnginePlugin::HandleMethodCall(
     const flutter::EncodableValue none;
 
     if (name == "initialize") {
-        result->Success(flutter::EncodableValue(player_->Initialize()));
+        // Answered later, on the platform thread, once the device is open.
+        std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> pending(std::move(result));
+        player_->InitializeAsync([pending](bool ok) { pending->Success(flutter::EncodableValue(ok)); });
     } else if (name == "dispose") {
         player_->Dispose(); result->Success(none);
     } else if (name == "loadSource") {

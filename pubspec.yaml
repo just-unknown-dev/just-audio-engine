@@ -1,6 +1,6 @@
 name: just_audio_engine
 description: "Game audio for Flutter: sound effects, music, streams and 3D sound, worked out in Dart and played natively by XAudio2, AVAudioEngine, OpenAL Soft, SoundPool and Web Audio."
-version: 2.0.0
+version: 2.1.0
 homepage: https://github.com/just-unknown-dev/just-audio-engine
 repository: https://github.com/just-unknown-dev/just-audio-engine
 issue_tracker: https://github.com/just-unknown-dev/just-audio-engine/issues
@@ -25,7 +25,7 @@ dependencies:
   flutter_web_plugins:
     sdk: flutter
   # The voice pool's buffers and its memory profile.
-  just_memory: ^0.1.0
+  just_memory: ^0.2.0
   # The web backend talks to the Web Audio API through it (no dart:html).
   web: ^1.1.1
 

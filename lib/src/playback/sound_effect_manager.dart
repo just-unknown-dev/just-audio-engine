@@ -48,6 +48,15 @@ class SoundEffectManager {
   Future<void> setVolume(String id, double volume) =>
       _engine.setSfxVolume(id, volume);
 
+  /// Sets the sound effect [id]'s pitch while it plays (1 as recorded).
+  Future<void> setPitch(String id, double pitch) =>
+      _engine.setSfxPitch(id, pitch);
+
+  /// Sets how fast the sound effect [id] plays while it plays (1 as
+  /// recorded).
+  Future<void> setSpeed(String id, double speed) =>
+      _engine.setSfxSpeed(id, speed);
+
   /// Sets the sound-effect channel's volume, 0..1.
   void setChannelVolume(double volume) =>
       _engine.setChannelVolume(AudioChannel.sfx, volume);

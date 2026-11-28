@@ -72,6 +72,20 @@ void main() {
       expect(backend.voiceVolumes['v_1'], closeTo(0.3, 1e-12));
     });
 
+    test('setSfxPitch and setSfxSpeed reach its voice while it plays; '
+        'nonsense and unknown ids do nothing', () async {
+      final id = await engine.playSfx('assets/a.wav', loop: true);
+      await engine.setSfxPitch(id!, 1.5);
+      await engine.setSfxSpeed(id, 0.75);
+      await engine.setSfxPitch(id, 0);
+      await engine.setSfxPitch(id, double.nan);
+      await engine.setSfxPitch('nope', 2);
+      expect(
+        backend.log.where((l) => l.startsWith('pitch') || l.startsWith('speed')),
+        ['pitch v_1 1.5', 'speed v_1 0.75'],
+      );
+    });
+
     test('cancelFadeSfx asks the backend', () async {
       final id = await engine.playSfx('assets/a.wav');
       await engine.cancelFadeSfx(id!);
@@ -396,6 +410,18 @@ void main() {
       expect(await audio.playSfx('assets/a.wav'), isNull);
       expect(await audio.playSfx('assets/a.wav'), isNull);
       expect(refusing.initializeCalls, 1);
+      await audio.dispose();
+    });
+
+    test('isStarting holds while the backend starts', () async {
+      final audio = AudioEngine.withBackend(FakeAudioBackend());
+      expect(audio.isStarting, isFalse);
+      final starting = audio.initialize();
+      expect(audio.isStarting, isTrue);
+      expect(audio.isInitialized, isFalse);
+      await starting;
+      expect(audio.isStarting, isFalse);
+      expect(audio.isInitialized, isTrue);
       await audio.dispose();
     });
 

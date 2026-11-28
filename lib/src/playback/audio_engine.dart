@@ -138,6 +138,10 @@ class AudioEngine {
   /// the backend itself.
   bool get isInitialized => _initialized;
 
+  /// Whether [initialize] is under way: a sound asked for now plays once
+  /// the backend has started.
+  bool get isStarting => _starting != null;
+
   /// Whether the music [playMusic] started is playing (not paused).
   bool get isMusicPlaying => _music?.isPlaying ?? false;
 
@@ -393,6 +397,22 @@ class AudioEngine {
       return;
     }
     await _setClipVolume(clip, volume);
+  }
+
+  /// Sets the pitch of the sound effect [id] while it plays: 1 as recorded,
+  /// 2 an octave up. An engine note follows its rpm this way.
+  Future<void> setSfxPitch(String id, double pitch) async {
+    final voiceId = _sfx[id]?.voiceId;
+    if (voiceId == null || !pitch.isFinite || pitch <= 0) return;
+    await _backend!.setVoicePitch(voiceId, pitch);
+  }
+
+  /// Sets how fast the sound effect [id] plays while it plays: 1 as
+  /// recorded.
+  Future<void> setSfxSpeed(String id, double speed) async {
+    final voiceId = _sfx[id]?.voiceId;
+    if (voiceId == null || !speed.isFinite || speed <= 0) return;
+    await _backend!.setVoiceSpeed(voiceId, speed);
   }
 
   /// Sets the effects of the sound effect [id], in order, in place of the

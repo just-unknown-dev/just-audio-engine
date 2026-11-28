@@ -109,15 +109,15 @@ packages:
       path: ".."
       relative: true
     source: path
-    version: "2.0.0"
+    version: "2.1.0"
   just_memory:
     dependency: transitive
     description:
       name: just_memory
-      sha256: "057fc762e1c7cb64fdd6654264a8f1e8fff86ecb04541ff610c87f5ac9ace99d"
+      sha256: e5ad1695c1b40059206f9b0cea5f600d8e829b76bcd37fac775b15b3379a58d0
       url: "https://pub.dev"
     source: hosted
-    version: "0.1.0"
+    version: "0.2.0"
   leak_tracker:
     dependency: transitive
     description:
