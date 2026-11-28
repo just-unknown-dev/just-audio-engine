@@ -84,6 +84,14 @@ final class Audio3DMotion {
     }
   }
 
+  /// Where the point was, moved by −([x], [y], [z]) with the world it is
+  /// in: no speed from the move.
+  void shift(double x, double y, double z) {
+    _x -= x;
+    _y -= y;
+    _z -= z;
+  }
+
   /// Forgets where the point was: the next [track] starts afresh.
   void reset() {
     _seen = false;

@@ -595,6 +595,22 @@ class AudioEngine {
     _listener = listener;
   }
 
+  /// The world moved back by ([x], [y], [z]) — a game's floating origin
+  /// shifted: every placed sound, the listener, and where each was (their
+  /// doppler) moved with it, so nothing jumps or bends in pitch.
+  void shiftOrigin(double x, double y, double z) {
+    Audio3DPosition moved(Audio3DPosition p) => Audio3DPosition(p.x - x, p.y - y, p.z - z);
+    for (final clip in _placed.values) {
+      final voice = clip.placement;
+      if (voice == null) continue;
+      voice
+        ..position = moved(voice.position)
+        ..motion.shift(x, y, z);
+    }
+    _listener = Audio3DListener(position: moved(_listener.position), forward: _listener.forward, up: _listener.up);
+    _listenerMotion.shift(x, y, z);
+  }
+
   // ── Sources ────────────────────────────────────────────────────────────────
 
   /// Lets go of the sources loaded for [path] (decoded for sound effects,

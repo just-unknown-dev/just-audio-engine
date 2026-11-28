@@ -1,3 +1,9 @@
+## 2.1.0
+
+### Added
+
+* `AudioEngine.shiftOrigin(x, y, z)`: every placed 3-D voice, the listener and the motion each is heard with move back by that much, so a game whose world's origin shifts (just_game_engine's floating origin) hears nothing jump and no Doppler from the shift.
+
 ## 2.0.0
 
 A restructure (feature folders, 3-D names that say so, one effects API), streams that stream, and fixes on every platform: web assets load, Windows reports a sound's end at once and no longer frees audio it is playing, and iOS/macOS survive interruptions and output changes.

@@ -39,6 +39,22 @@ void main() {
     expect(play.volume, closeTo(0.8 * 0.4 / 0.9, 1e-12));
   });
 
+  test('the world shifting moves its sounds and the listener together: nothing heard changes', () async {
+    await engine.playSfx(
+      'assets/hum.wav',
+      position3D: const Audio3DPosition(4, 0, 0),
+      settings3D: const Audio3DSettings(minDistance: 2, maxDistance: 20),
+    );
+    engine.update(dt: 1 / 60);
+    backend.mixes.clear();
+    engine
+      ..shiftOrigin(1000, 0, -500)
+      ..update(dt: 1 / 60);
+    expect(engine.listener.position.x, -1000);
+    expect(engine.listener.position.z, 500);
+    expect(backend.mixes, isEmpty, reason: 'the same pan, volume and pitch: no doppler from the move');
+  });
+
   test('a 2-D sound keeps its own pan and is not placed', () async {
     await engine.playSfx('assets/ui.wav', pan: -0.5);
     expect(backend.lastPlay!.spatial, isFalse);
