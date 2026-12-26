@@ -81,7 +81,9 @@ void main() {
       await engine.setSfxPitch(id, double.nan);
       await engine.setSfxPitch('nope', 2);
       expect(
-        backend.log.where((l) => l.startsWith('pitch') || l.startsWith('speed')),
+        backend.log.where(
+          (l) => l.startsWith('pitch') || l.startsWith('speed'),
+        ),
         ['pitch v_1 1.5', 'speed v_1 0.75'],
       );
     });
@@ -145,7 +147,10 @@ void main() {
       expect(engine.unloadUnused(bytes: 1, idle: Duration.zero), 1000);
       expect(engine.sources, hasLength(3));
       expect(engine.unloadUnused(idle: Duration.zero), 1000);
-      expect(engine.sources.map((s) => s.path), unorderedEquals(['assets/theme.ogg', 'assets/a.wav']));
+      expect(
+        engine.sources.map((s) => s.path),
+        unorderedEquals(['assets/theme.ogg', 'assets/a.wav']),
+      );
       await pumpEventQueue();
       expect(backend.disposedSources, unorderedEquals(['src_3', 'src_4']));
       await engine.playSfx('assets/b.wav');

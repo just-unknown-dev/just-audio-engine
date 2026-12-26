@@ -623,7 +623,8 @@ class AudioEngine {
   /// shifted: every placed sound, the listener, and where each was (their
   /// doppler) moved with it, so nothing jumps or bends in pitch.
   void shiftOrigin(double x, double y, double z) {
-    Audio3DPosition moved(Audio3DPosition p) => Audio3DPosition(p.x - x, p.y - y, p.z - z);
+    Audio3DPosition moved(Audio3DPosition p) =>
+        Audio3DPosition(p.x - x, p.y - y, p.z - z);
     for (final clip in _placed.values) {
       final voice = clip.placement;
       if (voice == null) continue;
@@ -631,7 +632,11 @@ class AudioEngine {
         ..position = moved(voice.position)
         ..motion.shift(x, y, z);
     }
-    _listener = Audio3DListener(position: moved(_listener.position), forward: _listener.forward, up: _listener.up);
+    _listener = Audio3DListener(
+      position: moved(_listener.position),
+      forward: _listener.forward,
+      up: _listener.up,
+    );
     _listenerMotion.shift(x, y, z);
   }
 
@@ -652,9 +657,7 @@ class AudioEngine {
   }
 
   Future<void> _dropSources(List<_SourceKey> keys) async {
-    final sourceIds = [
-      for (final key in keys) ?_sourceCache.remove(key),
-    ];
+    final sourceIds = [for (final key in keys) ?_sourceCache.remove(key)];
     keys.forEach(_sourceUsed.remove);
     final backend = _backend;
     if (sourceIds.isEmpty || backend == null || !_initialized) return;
@@ -665,7 +668,9 @@ class AudioEngine {
   /// memory, whether it plays and how long ago it was last asked for.
   List<AudioSourceInfo> get sources {
     final backend = _backend;
-    final sizes = backend is AudioSourceSizes ? backend as AudioSourceSizes : null;
+    final sizes = backend is AudioSourceSizes
+        ? backend as AudioSourceSizes
+        : null;
     final playing = _playingAssets;
     final now = _clock.elapsed;
     return [
@@ -689,10 +694,7 @@ class AudioEngine {
   /// of them when null). The next sound of one loads it again. Returns the
   /// bytes let go of, as far as the platform tells sizes: a sound of an
   /// unknown size counts as none.
-  int unloadUnused({
-    int? bytes,
-    Duration idle = const Duration(seconds: 30),
-  }) {
+  int unloadUnused({int? bytes, Duration idle = const Duration(seconds: 30)}) {
     final unused = [
       for (final s in sources)
         if (!s.stream && !s.playing && s.idle >= idle) s,

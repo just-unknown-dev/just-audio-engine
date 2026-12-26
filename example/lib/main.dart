@@ -4,6 +4,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+// Its replacement, material_ui, needs Flutter 3.47; this package runs on 3.44.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:just_audio_engine/just_audio_engine.dart';
