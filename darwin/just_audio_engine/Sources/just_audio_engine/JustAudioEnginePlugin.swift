@@ -42,7 +42,8 @@ public class JustAudioEnginePlugin: NSObject, FlutterPlugin {
         eventChannel?.setStreamHandler(player?.streamHandler)
     }
 
-    private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    // Public, as FlutterPlugin asks: Swift will not build it otherwise.
+    public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let p = player else {
             result(FlutterError(code: "NOT_INIT", message: "Player not ready", details: nil))
             return

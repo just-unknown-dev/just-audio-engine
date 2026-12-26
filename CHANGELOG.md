@@ -5,6 +5,10 @@
 * `AudioEngine.sources`: what is loaded now — each sound's size in memory (`AudioSourceInfo.bytes`: Windows, Android and the web say), whether it plays, and how long ago it was asked for.
 * `AudioEngine.unloadUnused(bytes:, idle:)`: lets go of decoded sounds nothing plays, those unused longest first; the next sound of one loads it again.
 
+### Fixed
+
+* iOS and macOS build: the plugin's `handle` method was private, which Swift refuses (2.0.0 and 2.1.0 did not build there).
+
 ## 2.1.0
 
 ### Added
