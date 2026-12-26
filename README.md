@@ -22,7 +22,7 @@ Game audio for Flutter, and the audio of [just_game_engine](https://pub.dev/pack
 
 ```yaml
 dependencies:
-  just_audio_engine: ^2.0.0
+  just_audio_engine: ^2.2.0
 ```
 
 ```dart
@@ -81,6 +81,15 @@ await audio.stopAllSfx();
 `isSfxPlaying(id)` is true until the sound is stopped or plays to its end.
 
 A path's source loads the first time it plays and is kept: decoded for a sound effect, streamed for music, so a path played both ways has one of each. `preload([...])` loads sound effects ahead of their first play (on a loading screen, say); `unloadSource(path)` lets go of both kinds when a path is no longer needed.
+
+`sources` lists what is loaded now: each one's size in memory (`bytes`, null on iOS, macOS and Linux, which do not say), whether it plays, and how long ago it was asked for. `unloadUnused()` lets go of decoded sounds that nothing plays and nobody asked for in the last 30 seconds, those unused longest first; the next sound of one loads it again:
+
+```dart
+audio.unloadUnused(); // all of them
+audio.unloadUnused(bytes: 8 << 20); // until about 8 MB are free
+```
+
+Where sizes are not known, `bytes` cannot be counted, so all the unused ones go.
 
 ### Channels and mute
 

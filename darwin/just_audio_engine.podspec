@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'just_audio_engine'
-  s.version          = '2.0.0'
+  s.version          = '2.2.0'
   s.summary          = 'Game audio for Flutter: the iOS and macOS player.'
   s.description      = <<-DESC
 The AVAudioEngine player of just_audio_engine: sound effects, music, streams,
