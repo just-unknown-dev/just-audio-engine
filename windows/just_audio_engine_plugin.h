@@ -161,6 +161,8 @@ public:
     // Source. A load decodes (or, streamed, opens) on the worker thread and
     // answers [done] on the platform thread.
     void LoadSource(const std::string& assetPath, bool stream, LoadDone done);
+    // Bytes a source holds decoded; 0 for a stream or an unknown one.
+    size_t SourceBytes(const std::string& sourceId);
     void DisposeSource(const std::string& sourceId);
 
     // Voice

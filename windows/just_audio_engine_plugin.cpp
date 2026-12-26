@@ -694,6 +694,12 @@ void JustAudioEnginePlayer::LoadSource(const std::string& assetPath, bool stream
     if (done) done(id, error);
 }
 
+size_t JustAudioEnginePlayer::SourceBytes(const std::string& sourceId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sources_.find(sourceId);
+    return it == sources_.end() || !it->second ? 0 : it->second->pcmData.size();
+}
+
 void JustAudioEnginePlayer::DisposeSource(const std::string& sourceId) {
     // Voices playing it hold it too, and play on to their end.
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1327,7 +1333,7 @@ void JustAudioEnginePlugin::HandleMethodCall(
         std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> pending(std::move(result));
         const std::string path = str("path");
         player_->LoadSource(path, bln("stream"),
-            [pending, path](const std::string& id, const std::string& error) {
+            [this, pending, path](const std::string& id, const std::string& error) {
                 if (id.empty()) {
                     pending->Error("LOAD_FAILED",
                         "Failed to load: " + path + " — " + (error.empty() ? "(no detail)" : error));
@@ -1335,6 +1341,8 @@ void JustAudioEnginePlugin::HandleMethodCall(
                 }
                 flutter::EncodableMap res;
                 res[flutter::EncodableValue("sourceId")] = flutter::EncodableValue(id);
+                res[flutter::EncodableValue("bytes")] =
+                    flutter::EncodableValue(static_cast<int64_t>(player_->SourceBytes(id)));
                 pending->Success(flutter::EncodableValue(res));
             });
     } else if (name == "disposeSource") {

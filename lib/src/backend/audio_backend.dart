@@ -2,6 +2,12 @@ import 'dart:typed_data';
 
 import 'audio_effect.dart';
 
+/// An [AudioBackend] that knows how much memory its sources hold.
+abstract interface class AudioSourceSizes {
+  /// Bytes the source [sourceId] holds decoded; null when not known.
+  int? bytesOf(String sourceId);
+}
+
 /// What every platform's player does for `AudioEngine`: load sources, play
 /// voices of them, and change those voices.
 ///

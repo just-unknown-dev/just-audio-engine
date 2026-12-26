@@ -128,6 +128,30 @@ void main() {
       expect(backend.plays.skip(4).map((p) => p.sourceId), ['src_2', 'src_1']);
     });
 
+    test('sources tells what is loaded, what plays and what is idle; '
+        'unloadUnused lets go of what nothing plays', () async {
+      backend.sourceBytes = 1000;
+      await engine.playMusic('assets/theme.ogg');
+      await engine.playSfx('assets/a.wav');
+      await engine.preload(['assets/b.wav', 'assets/c.wav']);
+      final byPath = {for (final s in engine.sources) s.path: s};
+      expect(byPath['assets/theme.ogg']!.stream, isTrue);
+      expect(byPath['assets/theme.ogg']!.bytes, 0);
+      expect(byPath['assets/a.wav']!.playing, isTrue);
+      expect(byPath['assets/b.wav']!.playing, isFalse);
+      expect(byPath['assets/b.wav']!.bytes, 1000);
+
+      expect(engine.unloadUnused(), 0, reason: 'asked for a moment ago');
+      expect(engine.unloadUnused(bytes: 1, idle: Duration.zero), 1000);
+      expect(engine.sources, hasLength(3));
+      expect(engine.unloadUnused(idle: Duration.zero), 1000);
+      expect(engine.sources.map((s) => s.path), unorderedEquals(['assets/theme.ogg', 'assets/a.wav']));
+      await pumpEventQueue();
+      expect(backend.disposedSources, unorderedEquals(['src_3', 'src_4']));
+      await engine.playSfx('assets/b.wav');
+      expect(backend.sourcesLoaded, 5, reason: 'loaded again when played');
+    });
+
     test('unloadSource lets go of both kinds of a path', () async {
       await engine.playMusic('assets/theme.ogg');
       await engine.playSfx('assets/theme.ogg');

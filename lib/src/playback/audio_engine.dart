@@ -63,6 +63,9 @@ class AudioEngine {
   /// successful loads are cached.
   final Map<_SourceKey, String> _sourceCache = {};
 
+  /// When each source was last asked for, on [_clock].
+  final Map<_SourceKey, Duration> _sourceUsed = {};
+
   /// The loads in flight, by the same key: a second ask for a source still
   /// loading waits for that load, rather than loading another copy.
   final Map<_SourceKey, Future<String?>> _sourceLoads = {};
@@ -234,6 +237,7 @@ class AudioEngine {
     }
     _streams.clear();
     _sourceCache.clear();
+    _sourceUsed.clear();
     _sourceLoads.clear();
     _listenerMotion.reset();
     final pool = _pool;
@@ -642,13 +646,66 @@ class AudioEngine {
   /// session does not keep every sound it ever played.
   Future<void> unloadSource(String path) async {
     final asset = audioAssetKey(path);
+    await _dropSources([
+      for (final stream in const [false, true]) (asset: asset, stream: stream),
+    ]);
+  }
+
+  Future<void> _dropSources(List<_SourceKey> keys) async {
     final sourceIds = [
-      for (final stream in const [false, true])
-        ?_sourceCache.remove((asset: asset, stream: stream)),
+      for (final key in keys) ?_sourceCache.remove(key),
     ];
+    keys.forEach(_sourceUsed.remove);
     final backend = _backend;
     if (sourceIds.isEmpty || backend == null || !_initialized) return;
     await Future.wait(sourceIds.map(backend.disposeSource));
+  }
+
+  /// What is loaded now, in no particular order: what each sound holds in
+  /// memory, whether it plays and how long ago it was last asked for.
+  List<AudioSourceInfo> get sources {
+    final backend = _backend;
+    final sizes = backend is AudioSourceSizes ? backend as AudioSourceSizes : null;
+    final playing = _playingAssets;
+    final now = _clock.elapsed;
+    return [
+      for (final MapEntry(:key, value: id) in _sourceCache.entries)
+        AudioSourceInfo(
+          path: key.asset,
+          stream: key.stream,
+          bytes: key.stream ? 0 : sizes?.bytesOf(id),
+          idle: now - (_sourceUsed[key] ?? Duration.zero),
+          playing: playing.contains(key.asset),
+        ),
+    ];
+  }
+
+  Set<String> get _playingAssets => {
+    for (final clip in _byVoice.values) audioAssetKey(clip.path),
+  };
+
+  /// Lets go of decoded sounds nothing plays and nobody asked for within
+  /// [idle], those unused longest first, until about [bytes] are free (all
+  /// of them when null). The next sound of one loads it again. Returns the
+  /// bytes let go of, as far as the platform tells sizes: a sound of an
+  /// unknown size counts as none.
+  int unloadUnused({
+    int? bytes,
+    Duration idle = const Duration(seconds: 30),
+  }) {
+    final unused = [
+      for (final s in sources)
+        if (!s.stream && !s.playing && s.idle >= idle) s,
+    ]..sort((a, b) => b.idle.compareTo(a.idle));
+    final keys = <_SourceKey>[];
+    var freed = 0;
+    for (final s in unused) {
+      if (bytes != null && freed >= bytes) break;
+      keys.add((asset: s.path, stream: false));
+      freed += s.bytes ?? 0;
+    }
+    if (keys.isNotEmpty) unawaited(_dropSources(keys));
+    return freed;
   }
 
   /// Loads [paths] ahead of their first sound, all at once; ones already
@@ -670,6 +727,7 @@ class AudioEngine {
   /// loaded once: asks that overlap share one load.
   Future<String?> _loadSource(String assetPath, {bool stream = false}) async {
     final key = (asset: assetPath, stream: stream);
+    _sourceUsed[key] = _clock.elapsed;
     if (_sourceCache[key] case final id?) return id;
     final lifetime = _lifetime;
     final loading = _sourceLoads[key] ??= _backend!.loadSource(
@@ -949,6 +1007,34 @@ class AudioEngine {
           ),
     );
   }
+}
+
+/// A sound file an [AudioEngine] holds ([AudioEngine.sources]).
+final class AudioSourceInfo {
+  /// The source of [path].
+  const AudioSourceInfo({
+    required this.path,
+    required this.stream,
+    required this.bytes,
+    required this.idle,
+    required this.playing,
+  });
+
+  /// Its asset key.
+  final String path;
+
+  /// Whether it is read from its file as it plays.
+  final bool stream;
+
+  /// Bytes it holds decoded; 0 for a stream, null where the platform does
+  /// not say.
+  final int? bytes;
+
+  /// How long ago it was last asked for.
+  final Duration idle;
+
+  /// Whether a voice plays it now.
+  final bool playing;
 }
 
 /// A cached source: its asset key, and whether it was loaded as a stream.

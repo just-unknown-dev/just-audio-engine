@@ -236,12 +236,27 @@ class JustAudioEnginePlayer(private val context: Context) {
                     spSounds.remove(sourceId)
                     sourceInfo.remove(sourceId)
                 }
-                done(mapOf("sourceId" to if (loaded) sourceId else null))
+                done(
+                    mapOf(
+                        "sourceId" to if (loaded) sourceId else null,
+                        "bytes" to soundPoolBytes(sourceInfo[sourceId])
+                    )
+                )
             }
         } catch (_: Exception) {
             sourceInfo.remove(sourceId)
             done(mapOf("sourceId" to null))
         }
+    }
+
+    /**
+     * About how much SoundPool holds of a sound: 16-bit samples at 44.1 kHz,
+     * of which it keeps a megabyte at most.
+     */
+    private fun soundPoolBytes(info: SourceInfo?): Int {
+        if (info == null) return 0
+        val samples = info.durationMs / 1000 * 44100
+        return (samples * 2 * info.channels).coerceAtMost(1048576.0).toInt()
     }
 
     fun disposeSource(sourceId: String) {

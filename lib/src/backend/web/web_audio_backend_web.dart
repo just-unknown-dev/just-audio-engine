@@ -96,7 +96,7 @@ final class _WebVoice {
 
 /// The Web Audio API's player, through `package:web` (no `dart:html`).
 @internal
-class WebAudioBackend implements AudioBackend {
+class WebAudioBackend implements AudioBackend, AudioSourceSizes {
   web.AudioContext? _ctx;
   web.GainNode? _masterGain;
 
@@ -209,6 +209,12 @@ class WebAudioBackend implements AudioBackend {
       return null;
     }
   }
+
+  @override
+  int? bytesOf(String sourceId) => switch (_buffers[sourceId]) {
+    final buffer? => buffer.length * buffer.numberOfChannels * 4,
+    null => null,
+  };
 
   @override
   Future<void> disposeSource(String sourceId) async {

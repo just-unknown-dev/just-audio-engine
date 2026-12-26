@@ -18,7 +18,7 @@ import 'audio_effect.dart';
 /// a fresh session), its calls do nothing from then on, and its [dispose]
 /// leaves the new session be. Events go to the backend that has the player.
 @internal
-class NativeAudioBackend implements AudioBackend {
+class NativeAudioBackend implements AudioBackend, AudioSourceSizes {
   static const _methods = MethodChannel(
     'com.justunknown.justaudioengine/methods',
   );
@@ -132,12 +132,24 @@ class NativeAudioBackend implements AudioBackend {
       'path': path,
       'stream': stream,
     });
-    return result?['sourceId'] as String?;
+    final id = result?['sourceId'] as String?;
+    // Windows and Android say how much it holds.
+    if (id != null && result?['bytes'] is int) {
+      _sourceBytes[id] = result!['bytes'] as int;
+    }
+    return id;
   }
 
+  final Map<String, int> _sourceBytes = {};
+
   @override
-  Future<void> disposeSource(String sourceId) =>
-      _invoke('disposeSource', {'sourceId': sourceId});
+  int? bytesOf(String sourceId) => _sourceBytes[sourceId];
+
+  @override
+  Future<void> disposeSource(String sourceId) {
+    _sourceBytes.remove(sourceId);
+    return _invoke('disposeSource', {'sourceId': sourceId});
+  }
 
   // ── Voice control ───────────────────────────────────────────────────────────
 

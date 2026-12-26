@@ -19,9 +19,15 @@ typedef PlayCall = ({
 });
 
 /// A backend that records every call, in [log] and in fields by kind.
-class FakeAudioBackend implements AudioBackend {
+class FakeAudioBackend implements AudioBackend, AudioSourceSizes {
   int _voiceCounter = 0;
   int _sourceCounter = 0;
+
+  /// What [bytesOf] answers.
+  int? sourceBytes;
+
+  @override
+  int? bytesOf(String sourceId) => sourceBytes;
 
   /// Every call, as `method args`, in order.
   final List<String> log = [];

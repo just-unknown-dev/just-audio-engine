@@ -1,3 +1,10 @@
+## Unreleased
+
+### Added
+
+* `AudioEngine.sources`: what is loaded now — each sound's size in memory (`AudioSourceInfo.bytes`: Windows, Android and the web say), whether it plays, and how long ago it was asked for.
+* `AudioEngine.unloadUnused(bytes:, idle:)`: lets go of decoded sounds nothing plays, those unused longest first; the next sound of one loads it again.
+
 ## 2.1.0
 
 ### Added
